@@ -49,9 +49,9 @@ function escapeHtml(value: string): string {
 		.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-function page(reply: FastifyReply, status: number, title: string, body: string) {
+function page(reply: FastifyReply, status: number, title: string, body: string, allowFormPost = false) {
 	return reply.code(status).header("Cache-Control", "no-store")
-		.header("Referrer-Policy", "no-referrer").header("X-Frame-Options", "DENY")
+		.header("Referrer-Policy", allowFormPost ? "strict-origin" : "no-referrer").header("X-Frame-Options", "DENY")
 		.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
 		.type("text/html; charset=utf-8")
 		.send(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`);
@@ -121,7 +121,7 @@ export async function createPrivateOIDCCertificationApp(options: CertificationOp
 		reply.header("Set-Cookie", `${COOKIE}=${handle}; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax`);
 		return page(reply, 200, "HAPI ID Private OIDC Certification",
 			'<p>Operator access only. Starting a test sends you to the HAPI ID production issuer.</p>' +
-			`<form method="post" action="/oidc-certification/start"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">Start test</button></form>`);
+			`<form method="post" action="/oidc-certification/start"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">Start test</button></form>`, true);
 	});
 
 	app.post("/oidc-certification/start", route, async (request, reply) => {
@@ -231,5 +231,5 @@ function renderResults(reply: FastifyReply, results: CertificationResult[], csrf
 	const resultRows = results.map(result => `<li><strong>${result.passed ? "PASS" : "FAIL"}</strong>: ${escapeHtml(result.name)}</li>`).join("");
 	const csrfField = csrf ? `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` : "";
 	return page(reply, 200, "HAPI ID OIDC Certification Results",
-		`<ol>${resultRows}</ol><form method="post" action="/oidc-certification/start">${csrfField}<button type="submit">Start another test</button></form>`);
+		`<ol>${resultRows}</ol><form method="post" action="/oidc-certification/start">${csrfField}<button type="submit">Start another test</button></form>`, Boolean(csrf));
 }
