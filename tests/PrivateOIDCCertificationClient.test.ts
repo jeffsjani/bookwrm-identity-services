@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { readFileSync } from "node:fs";
+import { chromium } from "playwright";
 import { createPrivateOIDCCertificationApp, verifyCertificationIdToken } from "../src/certification/PrivateOIDCCertificationClient.js";
 
 const redirectUri = "https://certification.hapiinc.com/oidc-certification/callback";
@@ -45,6 +46,7 @@ describe("private OIDC certification client", () => {
 		const app = await createPrivateOIDCCertificationApp({ env: env() });
 		const response = await app.inject({ method: "GET", url: "/oidc-certification" });
 		expect(response.statusCode).toBe(401);
+		expect(response.headers["referrer-policy"]).toBe("no-referrer");
 		await app.close();
 	});
 
@@ -56,6 +58,7 @@ describe("private OIDC certification client", () => {
 		jwk.use = "sig";
 
 		let nonce = "";
+		let issuedIdToken = "";
 		const app = await createPrivateOIDCCertificationApp({
 			env: env(),
 			fetch: vi.fn(async (input, init) => {
@@ -78,6 +81,7 @@ describe("private OIDC certification client", () => {
 						.setIssuedAt()
 						.setExpirationTime("5m")
 						.sign(privateKey);
+					issuedIdToken = idToken;
 					expect(params.get("grant_type")).toBe("authorization_code");
 					expect(params.get("code_verifier")).toBeTruthy();
 					expect(params.has("refresh_token")).toBe(false);
@@ -89,7 +93,9 @@ describe("private OIDC certification client", () => {
 		});
 
 		const root = await app.inject({ method: "GET", url: "/oidc-certification", headers: { authorization: basic() } });
+		expect(root.headers["referrer-policy"]).toBe("same-origin");
 		const cookie = root.headers["set-cookie"] as string;
+		expect(cookie).toMatch(/; Path=\/; Max-Age=600; HttpOnly; Secure; SameSite=Lax$/);
 		const handleCookie = cookie.split(";")[0];
 		const csrf = root.payload.match(/name="csrf" value="([^"]+)"/)?.[1] as string;
 		const start = await app.inject({ method: "POST", url: "/oidc-certification/start",
@@ -108,27 +114,126 @@ describe("private OIDC certification client", () => {
 		});
 		const text = callback.payload;
 		expect(callback.statusCode).toBe(200);
+		expect(callback.headers["referrer-policy"]).toBe("same-origin");
 		expect(text.match(/<strong>PASS<\/strong>/g)?.length).toBe(4);
+		expect(issuedIdToken).toBeTruthy();
+		expect(text).not.toContain(issuedIdToken);
 		expect(text).not.toContain("never-rendered");
 		expect(text).not.toContain(clientSecret);
+		expect(text).not.toContain(operatorPassword);
+		expect(text).not.toContain(handleCookie);
+		expect(text).not.toContain(state);
+		expect(text).not.toContain(nonce);
+		expect(text).not.toContain("one-time-code");
 		await app.close();
 	});
 
-	it("rejects an invalid start origin or missing CSRF", async () => {
+	it("rejects null, missing or foreign origins and missing or invalid CSRF", async () => {
 		const app = await createPrivateOIDCCertificationApp({ env: env() });
 		const root = await app.inject({ method: "GET", url: "/oidc-certification", headers: { authorization: basic() } });
 		const handleCookie = (root.headers["set-cookie"] as string).split(";")[0];
 		const csrf = root.payload.match(/name="csrf" value="([^"]+)"/)?.[1] as string;
-		const wrongOrigin = await app.inject({ method: "POST", url: "/oidc-certification/start",
-			headers: { authorization: basic(), cookie: handleCookie, origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" },
-			payload: new URLSearchParams({ csrf }).toString() });
-		const missingCsrf = await app.inject({ method: "POST", url: "/oidc-certification/start",
-			headers: { authorization: basic(), cookie: handleCookie, origin: "https://certification.hapiinc.com", "content-type": "application/x-www-form-urlencoded" },
-			payload: "" });
-		expect(wrongOrigin.statusCode).toBe(403);
-		expect(missingCsrf.statusCode).toBe(400);
+		for (const origin of ["null", undefined, "https://evil.example"]) {
+			const response = await app.inject({ method: "POST", url: "/oidc-certification/start",
+				headers: { authorization: basic(), cookie: handleCookie, ...(origin === undefined ? {} : { origin }),
+					"content-type": "application/x-www-form-urlencoded" },
+				payload: new URLSearchParams({ csrf }).toString() });
+			expect(response.statusCode).toBe(403);
+			expect(response.payload).not.toContain(csrf);
+			expect(response.payload).not.toContain(handleCookie);
+			expect(response.payload).not.toContain(clientSecret);
+		}
+		for (const payload of ["", new URLSearchParams({ csrf: "invalid" }).toString()]) {
+			const response = await app.inject({ method: "POST", url: "/oidc-certification/start",
+				headers: { authorization: basic(), cookie: handleCookie, origin: "https://certification.hapiinc.com",
+					"content-type": "application/x-www-form-urlencoded" }, payload });
+			expect(response.statusCode).toBe(400);
+			expect(response.payload).not.toContain(csrf);
+			expect(response.payload).not.toContain(handleCookie);
+			expect(response.payload).not.toContain(clientSecret);
+		}
 		await app.close();
 	});
+
+	it("submits a browser-generated same-origin form without contacting production", async () => {
+		const app = await createPrivateOIDCCertificationApp({ env: env() });
+		const browser = await chromium.launch();
+		try {
+			const context = await browser.newContext();
+			try {
+				let startOrigin: string | undefined;
+				let startStatus: number | undefined;
+				let startLocation: string | undefined;
+				let externalVisited = false;
+				let externalReferrer: string | undefined;
+				let externalAuthorization: string | undefined;
+				await context.route("**/*", async route => {
+					const request = route.request();
+					const url = new URL(request.url());
+					const headers = await request.allHeaders();
+					if (url.origin === "https://certification.hapiinc.com") {
+						const method = request.method();
+						if (method !== "GET" && method !== "POST") {
+							await route.abort();
+							return;
+						}
+						const response = await app.inject({ method,
+							url: `${url.pathname}${url.search}`, headers: { ...headers, authorization: basic() },
+							payload: request.postData() ?? undefined });
+						if (url.pathname === "/oidc-certification/start") {
+							startOrigin = headers.origin;
+							startStatus = response.statusCode;
+							startLocation = response.headers.location;
+							// Stop the redirect before the browser can contact the production issuer.
+							await route.fulfill({ status: 200, contentType: "text/html", body: "Redirect intercepted" });
+							return;
+						}
+						await route.fulfill({ status: response.statusCode,
+							headers: Object.fromEntries(Object.entries(response.headers)
+								.filter((entry): entry is [string, string | string[] | number] => entry[1] !== undefined)
+								.map(([name, value]) => [name, Array.isArray(value) ? value.join(", ") : String(value)])),
+							body: response.payload });
+					} else if (url.origin === "https://external.invalid") {
+						externalVisited = true;
+						externalReferrer = headers.referer;
+						externalAuthorization = headers.authorization;
+						await route.fulfill({ status: 200, contentType: "text/html", body: "External destination" });
+					} else {
+						await route.abort();
+					}
+				});
+				const browserPage = await context.newPage();
+				browserPage.setDefaultTimeout(5000);
+				browserPage.setDefaultNavigationTimeout(5000);
+				await browserPage.goto("https://certification.hapiinc.com/oidc-certification");
+				await browserPage.evaluate(() => {
+					const link = document.createElement("a");
+					link.href = "https://external.invalid/";
+					link.textContent = "External destination";
+					document.body.appendChild(link);
+				});
+				await browserPage.getByRole("link", { name: "External destination" }).click();
+				await browserPage.getByText("External destination").waitFor();
+				expect(externalVisited).toBe(true);
+				expect(externalReferrer).toBeUndefined();
+				expect(externalAuthorization).toBeUndefined();
+				await browserPage.goto("https://certification.hapiinc.com/oidc-certification");
+				await browserPage.getByRole("button", { name: "Start test" }).click();
+				expect(startOrigin).toBe("https://certification.hapiinc.com");
+				expect(startStatus).toBe(303);
+				expect(new URL(startLocation!).origin).toBe("https://id.hapiinc.com");
+				expect(new URL(startLocation!).pathname).toBe("/authorize");
+				expect(startLocation).not.toContain(clientSecret);
+				expect(startLocation).not.toContain(operatorPassword);
+				await browserPage.getByText("Redirect intercepted").waitFor();
+			} finally {
+				await context.close();
+			}
+		} finally {
+			await browser.close();
+			await app.close();
+		}
+	}, 30_000);
 
 	it("rejects an ID token with a mismatched nonce", async () => {
 		const { privateKey, publicKey } = await generateKeyPair("RS256");

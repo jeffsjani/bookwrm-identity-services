@@ -51,7 +51,7 @@ function escapeHtml(value: string): string {
 
 function page(reply: FastifyReply, status: number, title: string, body: string) {
 	return reply.code(status).header("Cache-Control", "no-store")
-		.header("Referrer-Policy", "no-referrer").header("X-Frame-Options", "DENY")
+		.header("Referrer-Policy", "same-origin").header("X-Frame-Options", "DENY")
 		.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
 		.type("text/html; charset=utf-8")
 		.send(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`);
