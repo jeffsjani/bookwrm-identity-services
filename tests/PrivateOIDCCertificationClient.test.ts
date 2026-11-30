@@ -93,7 +93,7 @@ describe("private OIDC certification client", () => {
 		});
 
 		const root = await app.inject({ method: "GET", url: "/oidc-certification", headers: { authorization: basic() } });
-		expect(root.headers["referrer-policy"]).toBe("same-origin");
+		expect(root.headers["referrer-policy"]).toBe("strict-origin");
 		const cookie = root.headers["set-cookie"] as string;
 		expect(cookie).toMatch(/; Path=\/; Max-Age=600; HttpOnly; Secure; SameSite=Lax$/);
 		const handleCookie = cookie.split(";")[0];
@@ -114,7 +114,7 @@ describe("private OIDC certification client", () => {
 		});
 		const text = callback.payload;
 		expect(callback.statusCode).toBe(200);
-		expect(callback.headers["referrer-policy"]).toBe("same-origin");
+		expect(callback.headers["referrer-policy"]).toBe("strict-origin");
 		expect(text.match(/<strong>PASS<\/strong>/g)?.length).toBe(4);
 		expect(issuedIdToken).toBeTruthy();
 		expect(text).not.toContain(issuedIdToken);
@@ -139,6 +139,7 @@ describe("private OIDC certification client", () => {
 					"content-type": "application/x-www-form-urlencoded" },
 				payload: new URLSearchParams({ csrf }).toString() });
 			expect(response.statusCode).toBe(403);
+			expect(response.headers["referrer-policy"]).toBe("no-referrer");
 			expect(response.payload).not.toContain(csrf);
 			expect(response.payload).not.toContain(handleCookie);
 			expect(response.payload).not.toContain(clientSecret);
@@ -148,10 +149,14 @@ describe("private OIDC certification client", () => {
 				headers: { authorization: basic(), cookie: handleCookie, origin: "https://certification.hapiinc.com",
 					"content-type": "application/x-www-form-urlencoded" }, payload });
 			expect(response.statusCode).toBe(400);
+			expect(response.headers["referrer-policy"]).toBe("no-referrer");
 			expect(response.payload).not.toContain(csrf);
 			expect(response.payload).not.toContain(handleCookie);
 			expect(response.payload).not.toContain(clientSecret);
 		}
+		const noSessionCallback = await app.inject({ method: "GET", url: "/oidc-certification/callback?code=synthetic-code&state=synthetic-state",
+			headers: { authorization: basic() } });
+		expect(noSessionCallback.headers["referrer-policy"]).toBe("no-referrer");
 		await app.close();
 	});
 
@@ -161,9 +166,7 @@ describe("private OIDC certification client", () => {
 		try {
 			const context = await browser.newContext();
 			try {
-				let startOrigin: string | undefined;
-				let startStatus: number | undefined;
-				let startLocation: string | undefined;
+				const starts: Array<{ origin: string | undefined; referer: string | undefined; status: number; location: string | undefined }> = [];
 				let externalVisited = false;
 				let externalReferrer: string | undefined;
 				let externalAuthorization: string | undefined;
@@ -181,9 +184,8 @@ describe("private OIDC certification client", () => {
 							url: `${url.pathname}${url.search}`, headers: { ...headers, authorization: basic() },
 							payload: request.postData() ?? undefined });
 						if (url.pathname === "/oidc-certification/start") {
-							startOrigin = headers.origin;
-							startStatus = response.statusCode;
-							startLocation = response.headers.location;
+							starts.push({ origin: headers.origin, referer: headers.referer,
+								status: response.statusCode, location: response.headers.location });
 							// Stop the redirect before the browser can contact the production issuer.
 							await route.fulfill({ status: 200, contentType: "text/html", body: "Redirect intercepted" });
 							return;
@@ -215,17 +217,42 @@ describe("private OIDC certification client", () => {
 				await browserPage.getByRole("link", { name: "External destination" }).click();
 				await browserPage.getByText("External destination").waitFor();
 				expect(externalVisited).toBe(true);
-				expect(externalReferrer).toBeUndefined();
+				expect(externalReferrer).toBe("https://certification.hapiinc.com/");
 				expect(externalAuthorization).toBeUndefined();
 				await browserPage.goto("https://certification.hapiinc.com/oidc-certification");
 				await browserPage.getByRole("button", { name: "Start test" }).click();
-				expect(startOrigin).toBe("https://certification.hapiinc.com");
-				expect(startStatus).toBe(303);
-				expect(new URL(startLocation!).origin).toBe("https://id.hapiinc.com");
-				expect(new URL(startLocation!).pathname).toBe("/authorize");
-				expect(startLocation).not.toContain(clientSecret);
-				expect(startLocation).not.toContain(operatorPassword);
 				await browserPage.getByText("Redirect intercepted").waitFor();
+
+				const callbackUrl = "https://certification.hapiinc.com/oidc-certification/callback?" +
+					"code=synthetic-code&state=synthetic-state&nonce=synthetic-nonce&secret=synthetic-secret";
+				await browserPage.goto(callbackUrl);
+				await browserPage.getByText("FAIL", { exact: true }).first().waitFor();
+				await browserPage.evaluate(() => {
+					const link = document.createElement("a");
+					link.href = "https://external.invalid/";
+					link.textContent = "External destination";
+					document.body.appendChild(link);
+				});
+				externalVisited = false;
+				await browserPage.getByRole("link", { name: "External destination" }).click();
+				await browserPage.getByText("External destination").waitFor();
+				expect(externalVisited).toBe(true);
+				expect(externalReferrer).toBe("https://certification.hapiinc.com/");
+				expect(externalAuthorization).toBeUndefined();
+
+				await browserPage.goto(callbackUrl);
+				await browserPage.getByRole("button", { name: "Start another test" }).click();
+				await browserPage.getByText("Redirect intercepted").waitFor();
+				expect(starts).toHaveLength(2);
+				for (const start of starts) {
+					expect(start.origin).toBe("https://certification.hapiinc.com");
+					expect(start.referer).toBe("https://certification.hapiinc.com/");
+					expect(start.status).toBe(303);
+					expect(new URL(start.location!).origin).toBe("https://id.hapiinc.com");
+					expect(new URL(start.location!).pathname).toBe("/authorize");
+					expect(start.location).not.toContain(clientSecret);
+					expect(start.location).not.toContain(operatorPassword);
+				}
 			} finally {
 				await context.close();
 			}
