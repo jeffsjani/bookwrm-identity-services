@@ -49,6 +49,7 @@ describe("H2 challenge lifecycle", () => {
 		const pilotId = "123e4567-e89b-42d3-a456-426614174000";
 		const pilotContext = { ...context, applicationId: pilotId };
 		const outside = await unrestricted.start(pilotContext, "outside@example.com", "REGISTRATION");
+		const identitiesBefore = await inMemoryIdentitySubjectRepository.list();
 		const wrongApp = await unrestricted.start(context, "pilot@example.com", "REGISTRATION");
 		const allowlist = emailPilotAllowlistFromEnvironment({
 			HAPI_EMAIL_PILOT_ALLOWLIST: "pilot@example.com",
@@ -69,6 +70,7 @@ describe("H2 challenge lifecycle", () => {
 		await expect(restricted.start({ ...context, applicationId: "another-application" }, "pilot@example.com", "REGISTRATION"))
 			.rejects.toMatchObject({ code: "PILOT_ACCESS_DENIED", statusCode: 403 });
 		expect(provider.messages).toHaveLength(2);
+		expect(await inMemoryIdentitySubjectRepository.list()).toEqual(identitiesBefore);
 		const allowed = await restricted.start(pilotContext, "pilot@EXAMPLE.com", "REGISTRATION");
 		expect(provider.messages).toHaveLength(3);
 		now += 60_000;
