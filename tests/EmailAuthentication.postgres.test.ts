@@ -147,6 +147,8 @@ describe.skipIf(!databaseUrl)("H4 isolated PostgreSQL identity resolution and si
 			const flow = await startInteractive(email);
 			expect(flow.mode).toBe("REGISTRATION");
 			expect((await challenges.findById(flow.challengeId))?.purpose).toBe("REGISTRATION");
+			expect((await pool.query("SELECT type, outcome FROM email_authentication_audit WHERE challenge_id=$1", [flow.challengeId])).rows)
+				.toEqual([{ type: "EMAIL_AUTHENTICATION_STARTED", outcome: "REGISTRATION_CHALLENGE_SENT" }]);
 			const result = await interactive.verify(flow.authorized, flow.challengeId, flow.code, flow.mode);
 			expect(result.mode).toBe("REGISTRATION");
 			if (result.mode !== "REGISTRATION") throw new Error("Expected H3 registration continuation");

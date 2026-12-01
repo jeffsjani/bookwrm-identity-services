@@ -121,9 +121,23 @@ export function interactiveEmailAuthentication(authentication: EmailAuthenticati
 					mode = "INELIGIBLE";
 				}
 			}
-			const started = mode === "REGISTRATION"
-				? await registrationFlow!.verification.start(authorized.context, normalizedEmail, "REGISTRATION")
-				: await authentication.start(h1(authorized), normalizedEmail);
+			if (mode === "REGISTRATION") {
+				let registration;
+				try {
+					registration = await registrationFlow!.verification.start(authorized.context, normalizedEmail, "REGISTRATION");
+				} catch (error) {
+					// Rejections (for example PILOT_ACCESS_DENIED) happen before any OTP is sent or identity exists.
+					await authentication.recordRegistrationStart(h1(authorized), null,
+						error instanceof VerificationError ? error.code : "AUTHENTICATION_UNAVAILABLE",
+						error instanceof VerificationError && error.code === "RATE_LIMITED"
+							? "EMAIL_AUTHENTICATION_RATE_LIMITED" : "EMAIL_AUTHENTICATION_FAILED").catch(() => undefined);
+					throw error;
+				}
+				await authentication.recordRegistrationStart(h1(authorized), registration.challengeId,
+					"REGISTRATION_CHALLENGE_SENT", "EMAIL_AUTHENTICATION_STARTED");
+				return { ...registration, mode };
+			}
+			const started = await authentication.start(h1(authorized), normalizedEmail);
 			return { ...started, mode };
 		},
 		async resend(authorized, challengeId, mode) {

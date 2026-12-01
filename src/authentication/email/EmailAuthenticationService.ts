@@ -32,6 +32,12 @@ export class EmailAuthenticationService {
 		});
 	}
 
+	// Durable record for the registration-mode start, which does not pass through start() above.
+	async recordRegistrationStart(authority: EmailAuthenticationContext, challengeId: string | null, outcome: string,
+		type: "EMAIL_AUTHENTICATION_STARTED" | "EMAIL_AUTHENTICATION_FAILED" | "EMAIL_AUTHENTICATION_RATE_LIMITED") {
+		await this.repository.audit(authority, type, challengeId, outcome);
+	}
+
 	consumeResult(authority: EmailAuthenticationContext, token: string) {
 		return this.repository.consumeResult(authority, token);
 	}
