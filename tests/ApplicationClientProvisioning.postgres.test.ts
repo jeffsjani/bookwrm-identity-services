@@ -12,8 +12,12 @@ const applicationId = "5d9e2a46-8a3b-4f7c-8e21-7c4b9a0d3f66";
 const secret = "B".repeat(64);
 const callback = "https://app.base44.com/api/apps/6a89a92c780c9ffa5ba886bc/auth/sso/callback";
 
-function cliPlan() {
-	const run = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", "--tenant-id", tenantId, "--application-id", applicationId],
+const sandboxAppId = "7a1c9e42-5b3d-4e8f-9a10-2c6d8b4f1e33";
+const sandboxCallback = "https://app.base44.com/api/apps/6b0f0f1bb6e7a0bee2a8a8d5/auth/sso/callback";
+
+function cliPlan(profile?: string, appId = applicationId) {
+	const run = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", ...(profile ? ["--profile", profile] : []),
+		"--tenant-id", tenantId, "--application-id", appId],
 		{ encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME } });
 	expect(run.status).toBe(0);
 	return JSON.parse(run.stdout.split("\nNo database changes made.")[0]).plan;
@@ -155,6 +159,35 @@ describe.skipIf(!databaseUrl)("eliteplus-web provisioning on disposable PostgreS
 		await expect(activateClient(db, { clientId: "eliteplus-web", applicationId }, dbName, schema)).rejects.toThrow(/exactly one suspended/);
 	});
 
+	describe("sandbox profile eliteplus-sso-sandbox", () => {
+		it("is pinned to the sandbox callback, suspended, and offers no override or unknown profile", () => {
+			const sandbox = cliPlan("eliteplus-sso-sandbox", sandboxAppId);
+			expect(sandbox.client).toMatchObject({ clientId: "eliteplus-sso-sandbox", redirectUris: [sandboxCallback], grantTypes: ["authorization_code"],
+				scopes: ["openid", "email", "profile"], authMethod: "client_secret_basic", requirePkce: true, initialStatus: "suspended" });
+			expect(sandbox.application).toMatchObject({ slug: "eliteplus-sso-sandbox", applicationKey: "ELITEPLUS_SSO_SANDBOX" });
+			expect(sandbox.tenant.slug).toBe("eliteplus-sports");
+			const bad = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", "--profile", "nope", "--tenant-id", tenantId, "--application-id", sandboxAppId],
+				{ encoding: "utf8", env: { PATH: process.env.PATH } });
+			expect(bad.status).not.toBe(0);
+		});
+
+		it("coexists with eliteplus-web in one tenant without modifying it, and activates independently", async () => {
+			const sandbox = cliPlan("eliteplus-sso-sandbox", sandboxAppId);
+			await run();
+			const before = await clientRow();
+			expect(await run(sandbox, "E".repeat(64))).toEqual({ action: "created", clientId: "eliteplus-sso-sandbox", status: "suspended" });
+			expect([await count("tenants"), await count("applications"), await count("oidc_clients")]).toEqual([1, 2, 2]);
+			expect(await clientRow()).toEqual(before);
+			expect((await run(sandbox, "E".repeat(64))).action).toBe("unchanged");
+			await expect(run(sandbox, secret)).rejects.toThrow(/credential differs/);
+			await expect(run({ ...sandbox, client: { ...sandbox.client, redirectUris: [callback] } }, "E".repeat(64))).rejects.toThrow(/differs/);
+			await activateClient(db, { clientId: "eliteplus-sso-sandbox", applicationId: sandboxAppId }, dbName, schema);
+			const statuses = (await db.query("SELECT client_id, status FROM oidc_clients ORDER BY client_id")).rows;
+			expect(statuses).toEqual([{ client_id: "eliteplus-sso-sandbox", status: "active" }, { client_id: "eliteplus-web", status: "suspended" }]);
+			await expect(activateClient(db, { clientId: "eliteplus-web", applicationId: sandboxAppId }, dbName, schema)).rejects.toThrow(/exactly one suspended/);
+		});
+	});
+
 	it("CLI plans without writing, and execution and activation refuse without explicit approvals", () => {
 		const clean = { PATH: process.env.PATH, HOME: process.env.HOME };
 		const exec = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", "--tenant-id", tenantId, "--application-id", applicationId, "--execute"],
@@ -162,9 +195,13 @@ describe.skipIf(!databaseUrl)("eliteplus-web provisioning on disposable PostgreS
 		expect(exec.status).not.toBe(0);
 		expect(exec.stderr).toMatch(/HAPI_APP_PROVISIONING_ACKNOWLEDGED/);
 		expect(exec.stdout + exec.stderr).not.toContain(secret);
-		const act = spawnSync(process.execPath, ["scripts/activate-eliteplus-web.mjs", "--application-id", applicationId], { encoding: "utf8", env: clean });
+		const act = spawnSync(process.execPath, ["scripts/activate-eliteplus-web.mjs", "--profile", "eliteplus-web", "--application-id", applicationId], { encoding: "utf8", env: clean });
 		expect(act.status).not.toBe(0);
 		expect(act.stderr).toMatch(/HAPI_APP_ACTIVATION_ACKNOWLEDGED/);
+		const sandboxAct = spawnSync(process.execPath, ["scripts/activate-eliteplus-web.mjs", "--profile", "eliteplus-sso-sandbox", "--application-id", sandboxAppId],
+			{ encoding: "utf8", env: { ...clean, HAPI_APP_ACTIVATION_ACKNOWLEDGED: "ACTIVATE_eliteplus-web" } });
+		expect(sandboxAct.status).not.toBe(0);
+		expect(sandboxAct.stderr).toMatch(/HAPI_APP_ACTIVATION_ACKNOWLEDGED/);
 		const spoof = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", "--tenant-id", tenantId, "--application-id", applicationId, "--execute"],
 			{ encoding: "utf8", input: secret, env: { ...clean, HAPI_APP_PROVISIONING_ACKNOWLEDGED: "true", HAPI_APP_PROVISIONING_TARGET: "https://id.hapiinc.com",
 				OIDC_ISSUER: "https://id.hapiinc.com", DATABASE_URL: databaseUrl!, HAPI_APP_PROVISIONING_DATABASE_HOST: "localhost" } });

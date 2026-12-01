@@ -43,6 +43,22 @@ describe("application-scoped Email OTP eligibility (additive to the pilot allowl
 		expect(allows("tester@example.com", eliteCtx)).toBe(false);
 		expect(allows("pilot@example.com", pilotCtx)).toBe(true);
 	});
+	it("keeps a sandbox application grant isolated from the production Elite+ application and the pilot", () => {
+		const sandboxApp = "7a1c9e42-5b3d-4e8f-9a10-2c6d8b4f1e33";
+		const raw = JSON.stringify([
+			{ applicationId: sandboxApp, tenantId: eliteTenant, emails: ["sandbox@example.com"], enabled: true },
+			{ applicationId: eliteApp, tenantId: eliteTenant, emails: ["member@example.com"], enabled: false }
+		]);
+		const { allows } = emailPilotAllowlistFromEnvironment(env({ HAPI_EMAIL_APPLICATION_ALLOWLISTS: raw }), true);
+		const sandboxCtx = { tenantId: eliteTenant, applicationId: sandboxApp };
+		expect(allows("sandbox@example.com", sandboxCtx)).toBe(true);
+		expect(allows("sandbox@example.com", eliteCtx)).toBe(false);
+		expect(allows("sandbox@example.com", pilotCtx)).toBe(false);
+		expect(allows("member@example.com", eliteCtx)).toBe(false);
+		expect(allows("member@example.com", sandboxCtx)).toBe(false);
+		expect(allows("pilot@example.com", sandboxCtx)).toBe(false);
+		expect(allows("pilot@example.com", pilotCtx)).toBe(true);
+	});
 	it.each([
 		"not json", "{}", '[{"applicationId":"x"}]',
 		JSON.stringify([{ applicationId: eliteApp, tenantId: eliteTenant, emails: ["*"], enabled: true }]),

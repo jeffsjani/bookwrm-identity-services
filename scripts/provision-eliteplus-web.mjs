@@ -2,13 +2,14 @@
 import pg from "pg";
 import { provisionApplicationClient } from "./application-client-provisioning.mjs";
 import { assertApprovedProductionTarget } from "./production-target-guard.mjs";
+import { planFor } from "./eliteplus-client-profiles.mjs";
 
-const USAGE = "usage: provision-eliteplus-web.mjs --tenant-id UUID --application-id UUID [--execute]  (secret via stdin, execute only)";
+const USAGE = "usage: provision-eliteplus-web.mjs [--profile eliteplus-web|eliteplus-sso-sandbox] --tenant-id UUID --application-id UUID [--execute]  (secret via stdin, execute only)";
 const args = new Map();
 for (let i = 2; i < process.argv.length; i++) {
 	const key = process.argv[i];
 	if (key === "--execute") continue;
-	if (!["--tenant-id", "--application-id"].includes(key)) throw new Error(USAGE);
+	if (!["--tenant-id", "--application-id", "--profile"].includes(key)) throw new Error(USAGE);
 	const value = process.argv[++i];
 	if (value === undefined) throw new Error(USAGE);
 	args.set(key, value.trim());
@@ -16,16 +17,7 @@ for (let i = 2; i < process.argv.length; i++) {
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 if (!uuid.test(args.get("--tenant-id") ?? "") || !uuid.test(args.get("--application-id") ?? "")) throw new Error("--tenant-id and --application-id must be explicitly approved UUIDs");
 
-// Fixed by the approved Base44 readiness report; the only callback ever registered.
-export const ELITEPLUS_CALLBACK = "https://app.base44.com/api/apps/6a89a92c780c9ffa5ba886bc/auth/sso/callback";
-const plan = {
-	issuer: "https://id.hapiinc.com",
-	tenant: { id: args.get("--tenant-id"), name: "Elite+ Sports", slug: "eliteplus-sports" },
-	application: { id: args.get("--application-id"), name: "Elite+ Sports", slug: "eliteplus-web", applicationKey: "ELITEPLUS",
-		allowedAuthenticationMethods: ["HAPI_EMAIL"], allowedIdentityProviders: [] },
-	client: { clientId: "eliteplus-web", redirectUris: [ELITEPLUS_CALLBACK], grantTypes: ["authorization_code"], responseTypes: ["code"],
-		scopes: ["openid", "email", "profile"], authMethod: "client_secret_basic", requirePkce: true, initialStatus: "suspended" }
-};
+const plan = planFor(args.get("--profile") ?? "eliteplus-web", args.get("--tenant-id"), args.get("--application-id"));
 
 if (!process.argv.includes("--execute")) {
 	console.log(JSON.stringify({ action: "plan-only", plan }, null, 2));
