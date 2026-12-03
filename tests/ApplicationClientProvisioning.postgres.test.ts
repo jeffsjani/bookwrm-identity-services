@@ -14,6 +14,8 @@ const callback = "https://app.base44.com/api/apps/6a89a92c780c9ffa5ba886bc/auth/
 
 const sandboxAppId = "7a1c9e42-5b3d-4e8f-9a10-2c6d8b4f1e33";
 const sandboxCallback = "https://app.base44.com/api/apps/6b0f0f1bb6e7a0bee2a8a8d5/auth/sso/callback";
+const enrollmentAppId = "45fe331e-88b6-44d0-8389-05d74848f4e3";
+const enrollmentCallback = "https://eliteplus.life/api/hapi-id/callback";
 
 function cliPlan(profile?: string, appId = applicationId) {
 	const run = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", ...(profile ? ["--profile", profile] : []),
@@ -22,6 +24,16 @@ function cliPlan(profile?: string, appId = applicationId) {
 	expect(run.status).toBe(0);
 	return JSON.parse(run.stdout.split("\nNo database changes made.")[0]).plan;
 }
+
+it("plans the enrollment client with the approved tenant, distinct application, and fixed security settings", () => {
+	const enrollment = cliPlan("eliteplus-enrollment", enrollmentAppId);
+	expect(enrollment.tenant).toMatchObject({ id: tenantId, slug: "eliteplus-sports" });
+	expect(enrollment.application).toMatchObject({ id: enrollmentAppId, slug: "eliteplus-enrollment", applicationKey: "ELITEPLUS_ENROLLMENT" });
+	expect(enrollment.client).toMatchObject({ clientId: "eliteplus-enrollment", redirectUris: [enrollmentCallback],
+		grantTypes: ["authorization_code"], responseTypes: ["code"], scopes: ["openid", "email", "profile"],
+		authMethod: "client_secret_basic", requirePkce: true, initialStatus: "suspended" });
+	expect(enrollment.application.id).not.toBe(sandboxAppId);
+});
 
 describe.skipIf(!databaseUrl)("eliteplus-web provisioning on disposable PostgreSQL", () => {
 	const schema = `app_${randomUUID().replaceAll("-", "")}`;
@@ -169,6 +181,24 @@ describe.skipIf(!databaseUrl)("eliteplus-web provisioning on disposable PostgreS
 			const bad = spawnSync(process.execPath, ["scripts/provision-eliteplus-web.mjs", "--profile", "nope", "--tenant-id", tenantId, "--application-id", sandboxAppId],
 				{ encoding: "utf8", env: { PATH: process.env.PATH } });
 			expect(bad.status).not.toBe(0);
+		});
+
+		it("creates enrollment alongside existing clients without changing them and rejects conflicts", async () => {
+			const sandbox = cliPlan("eliteplus-sso-sandbox", sandboxAppId);
+			const enrollment = cliPlan("eliteplus-enrollment", enrollmentAppId);
+			await run();
+			await run(sandbox, "E".repeat(64));
+			const before = (await db.query("SELECT * FROM oidc_clients ORDER BY client_id")).rows;
+			expect(await run(enrollment, "F".repeat(64))).toEqual({ action: "created", clientId: "eliteplus-enrollment", status: "suspended" });
+			const row = (await db.query("SELECT * FROM oidc_clients WHERE client_id=$1", [enrollment.client.clientId])).rows[0];
+			expect(row).toMatchObject({ application_id: enrollmentAppId, redirect_uris: [enrollmentCallback],
+				scopes: ["openid", "email", "profile"], grant_types: ["authorization_code"], response_types: ["code"],
+				token_endpoint_auth_method: "client_secret_basic", require_pkce: true, status: "suspended" });
+			expect((await db.query("SELECT tenant_id FROM applications WHERE id=$1", [enrollmentAppId])).rows[0].tenant_id).toBe(tenantId);
+			expect((await db.query("SELECT * FROM oidc_clients WHERE client_id <> $1 ORDER BY client_id", [enrollment.client.clientId])).rows).toEqual(before);
+			await expect(run(enrollment, "G".repeat(64))).rejects.toThrow(/credential differs/);
+			await expect(run({ ...enrollment, application: { ...enrollment.application, id: randomUUID() } }, "F".repeat(64))).rejects.toThrow(/application differs/);
+			expect([await count("tenants"), await count("applications"), await count("oidc_clients")]).toEqual([1, 3, 3]);
 		});
 
 		it("coexists with eliteplus-web in one tenant without modifying it, and activates independently", async () => {
