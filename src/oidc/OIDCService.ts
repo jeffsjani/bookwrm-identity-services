@@ -2265,6 +2265,12 @@ export class OIDCService {
 										message: "This sign-in is connected to an account that can't be used right now." }));
 						}
 						if (resolution.status === "unlinked") {
+								if (provider === "GOOGLE" && featureFlags.isGoogleLinkOnlyClient(interaction.clientId)) {
+										// Link-only client: never persist the identity or offer registration.
+										logLogin(request, flow, interaction, startedAt, false, "google_unlinked_link_only");
+										return send(reply, 403, messagePage({ title: "Google isn't connected",
+												message: "This Google account isn't connected to a HAPI ID. Connect it from your account's sign-in methods first." }));
+								}
 								// Returning-user resolution found nothing: persist the SERVER-verified identity on
 								// the interaction and ask the user to choose explicitly. No account is created or
 								// linked yet, and matching emails never resolve this automatically.
@@ -2343,6 +2349,10 @@ export class OIDCService {
 								const federation = interaction.federation;
 								if (!federation || !await this.interactionClientStillValid(interaction)) return expired(reply);
 								const flow = `universal_login_federated_${federation.provider.toLowerCase()}_register`;
+								if (federation.provider === "GOOGLE" && featureFlags.isGoogleLinkOnlyClient(interaction.clientId)) {
+										logLogin(request, flow, interaction, startedAt, false, "google_unlinked_link_only");
+										return reply.code(403).send({ error: "registration_not_allowed" });
+								}
 								const choice = loaded.body.choice;
 								if (choice === "email") {
 										if (federation.provider === "APPLE") {

@@ -56,6 +56,13 @@ export class FeatureFlagService {
 		isAccountLinkingApiEnabled(): boolean {
 				return configuration.getFeatureFlag("HAPI_ACCOUNT_LINKING_API_ENABLED", false);
 		}
+
+		// Default-empty allowlist of OIDC client ids for which an unlinked Google identity may NOT
+		// register a new HAPI subject (sign-in succeeds only for an already linked identity).
+		isGoogleLinkOnlyClient(clientId: string): boolean {
+				const raw = configuration.get("HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS") ?? "";
+				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(clientId);
+		}
 }
 
 export const featureFlags = new FeatureFlagService();
