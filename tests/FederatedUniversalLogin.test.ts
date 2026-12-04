@@ -360,6 +360,7 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 			expect(page.statusCode, page.body).toBe(200);
 			expect(page.body).toContain("Email OTP");
 			expect(page.body).toContain("Connect Google");
+			expect(page.headers["content-security-policy"]).toContain("form-action 'self' https://accounts.google.com");
 			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
 				...form({ csrf: "invalid" }, cookie) })).statusCode).toBe(403);
 			const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",

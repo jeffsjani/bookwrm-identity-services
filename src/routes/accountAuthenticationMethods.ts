@@ -248,10 +248,10 @@ export async function registerAccountAuthenticationMethodRoutes(
 						connected ? "<p>Google is connected to this HAPI ID.</p>" :
 						available ? `<form method="post" action="/account/sign-in-methods/google">${csrfField(csrf)}<button type="submit">Connect Google</button></form>` :
 						"<p>Google connection is unavailable.</p>");
-				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body,
-						formActionSelf: true });
+				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body });
 				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
-						.header("X-Frame-Options", "DENY").header("Content-Security-Policy", page.contentSecurityPolicy)
+						.header("X-Frame-Options", "DENY").header("Content-Security-Policy",
+								`${page.contentSecurityPolicy}; form-action 'self' https://accounts.google.com`)
 						.type("text/html; charset=utf-8").send(page.html);
 		});
 
