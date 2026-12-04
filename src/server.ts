@@ -3,6 +3,8 @@ import helmet from "@fastify/helmet";
 import formbody from "@fastify/formbody";
 
 import { configuration } from "./config/ConfigurationService.js";
+import { featureFlags } from "./config/FeatureFlagService.js";
+import { GoogleIdentityTokenVerifier } from "./identity/federation/GoogleIdentityTokenVerifier.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerDiagnosticsRoutes } from "./routes/diagnostics.js";
 import { registerPrivateIdRoutes } from "./routes/privateid.js";
@@ -106,7 +108,19 @@ await registerPrivateIDEnrollmentRoutes(app);
 // Keep existing consumers intact, but do not expose this bypass on HAPI staging or production.
 await registerIdentityAccountLinkRoutes(app, { enabled: !isStagingIssuer && !isHapiProductionIssuer });
 // HAPI ID V2-D: authenticated account-linking API (default-off HAPI_ACCOUNT_LINKING_API_ENABLED).
-await registerAccountAuthenticationMethodRoutes(app);
+let googleLinkVerifier: GoogleIdentityTokenVerifier | undefined;
+const googleLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
+		sessionsProvider: () => oidcService.getSessionService(),
+		transactionsProvider: () => oidcService.getFederationTransactions(),
+		googleAuthorization: () => oidcService.googleAuthorizationForLinking(),
+		googleVerifier: () => {
+				if (!featureFlags.isGoogleFederationEnabled()) return null;
+				const config = configuration.getGoogleFederationConfiguration();
+				if (!config) return null;
+				return googleLinkVerifier ??= new GoogleIdentityTokenVerifier({ expectedAudiences: [config.clientId] });
+		}
+});
+oidcService.configureGoogleLinkCallback(googleLinkCallback);
 await registerAuthenticatorStatusRoutes(app);
 const emailAuthentication = await configureEmailVerification(app);
 const registration = await configureRegistration(app);

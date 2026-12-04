@@ -80,7 +80,7 @@ import {
 		GOOGLE_TOKEN_ENDPOINT,
 		type AppleExchangeDiagnostic
 } from "../identity/federation/FederatedAuthorizationService.js";
-import { FederationTransactionStore } from "../identity/federation/FederationTransactionStore.js";
+import { FederationTransactionStore, type FederationTransaction } from "../identity/federation/FederationTransactionStore.js";
 import {
 		federatedIdentityResolutionService,
 		type FederatedIdentityResolutionService
@@ -267,6 +267,8 @@ export class OIDCService {
 		private sessionService?: HapiSessionService;
 		private appleFederation?: FederatedAuthorizationService;
 		private googleFederation?: FederatedAuthorizationService;
+		private googleLinkCallback?: (request: FastifyRequest, reply: FastifyReply, transaction: FederationTransaction,
+				verified: VerifiedFederatedIdentity) => Promise<FastifyReply>;
 		private readonly metrics: OIDCMetrics = {
 				authorizationRequests: 0,
 				tokensIssued: 0,
@@ -303,6 +305,14 @@ export class OIDCService {
 
 		configureEmailAuthentication(handoff: EmailOIDCHandoff): void {
 				this.emailAuthentication = handoff;
+		}
+
+		configureGoogleLinkCallback(callback: NonNullable<OIDCService["googleLinkCallback"]>): void {
+				this.googleLinkCallback = callback;
+		}
+
+		googleAuthorizationForLinking(): FederatedAuthorizationService | null {
+				return this.federatedService("GOOGLE");
 		}
 
 		async configureProvider(): Promise<Provider> {
@@ -1488,6 +1498,8 @@ export class OIDCService {
 								passkeyAvailable: featureFlags.isPasskeyAuthenticationEnabled() &&
 										registration.application.allowedAuthenticationMethods.includes("PASSKEY"),
 								...(continuation ? { continueAs: continuation.subject.email ?? continuation.subject.displayName ?? "your account" } : {}),
+								...(continuation && featureFlags.isAccountLinkingApiEnabled() && featureFlags.isGoogleFederationEnabled()
+										? { manageSignIn: true } : {}),
 								...(errorMessage !== undefined ? { error: errorMessage } : {}) }));
 				};
 
@@ -1853,7 +1865,7 @@ export class OIDCService {
 								const cookies = [this.interactionCookie(null),
 										`${PASSKEY_ENROLLMENT_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`];
 								const sessionCookie = await this.maybeEstablishSession(request, completed.principal, completed.interaction.clientId);
-								if (sessionCookie) cookies.push(sessionCookie);
+								if (sessionCookie) cookies.push(...sessionCookie);
 								return reply.header("Set-Cookie", cookies).header("Cache-Control", "no-store")
 										.header("Referrer-Policy", "no-referrer").send({ redirect });
 						} catch (error) {
@@ -1891,7 +1903,7 @@ export class OIDCService {
 								const cookies = [this.interactionCookie(null),
 										`${PASSKEY_ENROLLMENT_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`];
 								const sessionCookie = await this.maybeEstablishSession(request, completed.principal, completed.interaction.clientId);
-								if (sessionCookie) cookies.push(sessionCookie);
+								if (sessionCookie) cookies.push(...sessionCookie);
 								return reply.header("Set-Cookie", cookies).header("Cache-Control", "no-store")
 										.header("Referrer-Policy", "no-referrer").redirect(redirect, 303);
 						} catch (error) {
@@ -2092,7 +2104,7 @@ export class OIDCService {
 										clientId: interaction.clientId, correlationId, authenticationMethod: "email", httpStatus: 303 });
 								const cookies = [this.interactionCookie(null)];
 								const sessionCookie = await this.maybeEstablishSession(request, principal, interaction.clientId);
-								if (sessionCookie) cookies.push(sessionCookie);
+								if (sessionCookie) cookies.push(...sessionCookie);
 								reply.header("Set-Cookie", cookies);
 								return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer").redirect(redirect, 303);
 						} catch (error) {
@@ -2240,6 +2252,9 @@ export class OIDCService {
 								return expired(reply);
 						}
 						const { transaction, verified } = outcome;
+						if (provider === "GOOGLE" && transaction.purpose === "link" && this.googleLinkCallback) {
+								return this.googleLinkCallback(request, reply, transaction, verified);
+						}
 						if (transaction.purpose !== "login" || !transaction.interactionHandle) return expired(reply);
 						const interaction = await this.interactions.find(transaction.interactionHandle);
 						if (!interaction || !await this.interactionClientStillValid(interaction)) return expired(reply);
@@ -2294,7 +2309,7 @@ export class OIDCService {
 						const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
 						const cookies = [this.interactionCookie(null)];
 						const sessionCookie = await this.maybeEstablishSession(request, principal, interaction.clientId);
-						if (sessionCookie) cookies.push(sessionCookie);
+						if (sessionCookie) cookies.push(...sessionCookie);
 						logLogin(request, flow, consumed, startedAt, true, "", principal.id);
 						reply.header("Set-Cookie", cookies);
 						return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer").redirect(redirect, 303);
@@ -2383,7 +2398,7 @@ export class OIDCService {
 								const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
 								const cookies = [this.interactionCookie(null)];
 								const sessionCookie = await this.maybeEstablishSession(request, principal, interaction.clientId);
-								if (sessionCookie) cookies.push(sessionCookie);
+								if (sessionCookie) cookies.push(...sessionCookie);
 								logLogin(request, flow, consumed, startedAt, true, "", principal.id);
 								reply.header("Set-Cookie", cookies);
 								return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer").redirect(redirect, 303);
@@ -2626,7 +2641,7 @@ export class OIDCService {
 
 		// ---- HAPI ID V2-D federation collaborators (all behind default-off flags) ----
 
-		private getFederationTransactions(): FederationTransactionStore {
+		getFederationTransactions(): FederationTransactionStore {
 				if (!this.federationTransactions) {
 						this.federationTransactions = new FederationTransactionStore();
 				}
@@ -2640,7 +2655,7 @@ export class OIDCService {
 				return this.federationResolution;
 		}
 
-		private getSessionService(): HapiSessionService {
+		getSessionService(): HapiSessionService {
 				if (!this.sessionService) {
 						this.sessionService = new HapiSessionService();
 				}
@@ -2724,7 +2739,7 @@ export class OIDCService {
 		// never allowed to break the login itself. Fixation-safe: any session token the browser
 		// already held is revoked by establishSession before the new one exists.
 		private async maybeEstablishSession(request: FastifyRequest, principal: AuthenticatedUser,
-				clientId: string): Promise<string | undefined> {
+				clientId: string): Promise<string[] | undefined> {
 				if (!featureFlags.isPersistentSessionsEnabled() || !principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
 						return undefined;
 				}
@@ -2739,7 +2754,8 @@ export class OIDCService {
 								...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
 								...(supersedes !== undefined ? { supersedesSessionToken: supersedes } : {})
 						});
-						return established.setCookie;
+						return featureFlags.isAccountLinkingApiEnabled()
+								? [established.setCookie, established.csrfCookie] : [established.setCookie];
 				} catch (error) {
 						request.log.error({ event: "HAPI_SESSION_ESTABLISH_FAILED" }, "Failed to establish HAPI session");
 						return undefined;

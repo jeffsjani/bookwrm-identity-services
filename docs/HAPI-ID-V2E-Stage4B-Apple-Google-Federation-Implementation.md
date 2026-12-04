@@ -154,6 +154,30 @@ GOOGLE_REDIRECT_URI=https://id-staging.hapiinc.com/federation/google/callback
 
 Keep the provider flag false until the staging activation approval is complete.
 
+### Google connection to an existing HAPI ID
+
+The HAPI-hosted `/account/sign-in-methods` page lists the authenticated member's methods and
+offers Connect Google. A fresh email OTP login must establish the HAPI session while account
+linking is enabled; older sessions lack the session-bound CSRF cookie and require a new login.
+The Google callback consumes a single-use state, exchanges the code on the server, verifies the
+token and transaction nonce, and links only to the same recently authenticated session. It does
+not create a subject, application link, role, or entitlement. Email is never used to match accounts.
+Unlinking remains available through the authenticated account-methods API.
+
+For a separately authorized restricted live test, the minimum flags are
+`HAPI_UNIVERSAL_LOGIN_ENABLED`, `HAPI_EMAIL_AUTHENTICATION_ENABLED`,
+`HAPI_PERSISTENT_SESSIONS_ENABLED`, `HAPI_ACCOUNT_LINKING_API_ENABLED`, and
+`HAPI_GOOGLE_FEDERATION_ENABLED`. The selected active application must allow both `HAPI_EMAIL`
+and `EXTERNAL_OIDC`, with an active tenant and a narrowly scoped active OAuth client, a registered
+redirect URI, PKCE, and an approved exact test-email grant. Production email also requires the
+configured pilot allowlist and application ID. Verify `GOOGLE_REDIRECT_URI` exactly matches the
+issuer's `/federation/google/callback` registered in Google Cloud.
+
+These are prerequisites, not authorization to change production. In particular, an all-suspended
+client policy prevents a new OAuth login. Do not activate a client or enable flags without separate
+approval; leave refresh grants and unrelated federation flags off. The staging test console
+explicitly refuses persistent sessions, so it cannot be used for this linking test as configured.
+
 ## 8. Apple Developer setup, after separate activation approval
 
 Use a separate staging Services ID:

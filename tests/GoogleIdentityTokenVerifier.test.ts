@@ -124,6 +124,11 @@ describe("V2-D Google identity-token verification (synthetic keys)", () => {
 				const verifier = buildVerifier();
 				await expect(verifier.verify(await syntheticGoogleToken({ expiresIn: -60 }), { nonce: NONCE }))
 						.rejects.toMatchObject({ code: "token_expired" });
+				const withoutExpiration = await new SignJWT({ sub: "google-subject", nonce: NONCE })
+						.setProtectedHeader({ alg: "RS256", kid: "google-synthetic-1" })
+						.setIssuer(GOOGLE_ISSUER).setAudience(AUDIENCE).sign(signingKey);
+				await expect(verifier.verify(withoutExpiration, { nonce: NONCE }))
+						.rejects.toMatchObject({ code: "invalid_token" });
 		});
 
 		it("rejects nonce mismatches, missing nonces, and transactions without an expected nonce", async () => {

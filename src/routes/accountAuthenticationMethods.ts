@@ -12,9 +12,10 @@ import {
 		APPLICATION_OWNERSHIP_PROOF_AUDIENCE
 } from "../identity/ApplicationAccountLinkCeremony.js";
 import type { FederatedAuthorizationService } from "../identity/federation/FederatedAuthorizationService.js";
-import type { FederatedIdentityTokenVerifier } from "../identity/federation/FederatedIdentityTypes.js";
-import { FederationTransactionStore } from "../identity/federation/FederationTransactionStore.js";
+import type { FederatedIdentityTokenVerifier, VerifiedFederatedIdentity } from "../identity/federation/FederatedIdentityTypes.js";
+import { FederationTransactionStore, type FederationTransaction } from "../identity/federation/FederationTransactionStore.js";
 import {
+		HAPI_CSRF_COOKIE,
 		HAPI_SESSION_COOKIE,
 		HapiSessionError,
 		HapiSessionService
@@ -23,6 +24,7 @@ import type { HapiSession } from "../models/HapiSession.js";
 import type { ExternalIdentityProvider, IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
 import { OIDCRateLimiter } from "../oidc/infrastructure/OIDCRateLimiter.js";
 import { RefreshTokenRotationService } from "../oidc/refresh/RefreshTokenRotationService.js";
+import { csrfField, escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
 
 // V2-C design §2.6: sensitive account-linking changes require authentication within this window.
 export const RECENT_AUTHENTICATION_MAX_AGE_MS = 600_000;
@@ -30,13 +32,17 @@ export const HAPI_CSRF_HEADER = "x-hapi-csrf";
 
 export type AccountAuthenticationMethodsDependencies = {
 		sessions?: HapiSessionService;
+		sessionsProvider?: () => HapiSessionService;
 		federation?: IdentityFederationService;
 		transactions?: FederationTransactionStore;
+		transactionsProvider?: () => FederationTransactionStore;
 		// Server-side provider verifiers; a provider without a verifier cannot be linked.
 		verifiers?: Partial<Record<ExternalIdentityProvider, FederatedIdentityTokenVerifier>>;
 		// Optional provider authorization integrations used to describe the authorization request a
 		// client must launch (client id, redirect URI, scope). Verification never depends on these.
 		authorization?: Partial<Record<ExternalIdentityProvider, FederatedAuthorizationService>>;
+		googleAuthorization?: () => FederatedAuthorizationService | null;
+		googleVerifier?: () => FederatedIdentityTokenVerifier | null;
 		rateLimiter?: OIDCRateLimiter;
 		refreshRotation?: RefreshTokenRotationService;
 		applicationAccountLinkCeremony?: ApplicationAccountLinkCeremony;
@@ -52,6 +58,11 @@ type ResolvedDependencies = Required<Pick<AccountAuthenticationMethodsDependenci
 function readSessionCookie(request: FastifyRequest): string | undefined {
 		return request.headers.cookie?.split(";").map(value => value.trim())
 				.find(value => value.startsWith(`${HAPI_SESSION_COOKIE}=`))?.slice(HAPI_SESSION_COOKIE.length + 1) || undefined;
+}
+
+function readCsrfCookie(request: FastifyRequest): string {
+		return request.headers.cookie?.split(";").map(value => value.trim())
+				.find(value => value.startsWith(`${HAPI_CSRF_COOKIE}=`))?.slice(HAPI_CSRF_COOKIE.length + 1) ?? "";
 }
 
 function methodsView(methods: IdentityAuthenticationMethod[]) {
@@ -88,14 +99,15 @@ function methodsView(methods: IdentityAuthenticationMethod[]) {
 export async function registerAccountAuthenticationMethodRoutes(
 		app: FastifyInstance,
 		dependencies: AccountAuthenticationMethodsDependencies = {}
-): Promise<void> {
+): Promise<(request: FastifyRequest, reply: FastifyReply, transaction: FederationTransaction,
+		verified: VerifiedFederatedIdentity) => Promise<FastifyReply>> {
 		let resolved: ResolvedDependencies | undefined;
 		const deps = (): ResolvedDependencies => {
 				if (!resolved) {
 						resolved = {
-								sessions: dependencies.sessions ?? new HapiSessionService(),
+								sessions: dependencies.sessions ?? dependencies.sessionsProvider?.() ?? new HapiSessionService(),
 								federation: dependencies.federation ?? identityFederationService,
-								transactions: dependencies.transactions ?? new FederationTransactionStore(),
+								transactions: dependencies.transactions ?? dependencies.transactionsProvider?.() ?? new FederationTransactionStore(),
 								verifiers: dependencies.verifiers ?? {},
 								authorization: dependencies.authorization ?? {},
 								rateLimiter: dependencies.rateLimiter ?? new OIDCRateLimiter(),
@@ -108,12 +120,16 @@ export async function registerAccountAuthenticationMethodRoutes(
 		};
 
 		const enabled = () => featureFlags.isAccountLinkingApiEnabled();
+		const verifierFor = (provider: ExternalIdentityProvider) =>
+				(provider === "GOOGLE" ? dependencies.googleVerifier?.() : undefined) ?? deps().verifiers[provider];
+		const authorizationFor = (provider: ExternalIdentityProvider) =>
+				(provider === "GOOGLE" ? dependencies.googleAuthorization?.() : undefined) ?? deps().authorization[provider];
 
 		type AuthenticatedContext = { session: HapiSession };
 
 		// Shared guard: flag, session, rate limits, CSRF (mutations), recent authentication.
 		const authenticate = async (request: FastifyRequest, reply: FastifyReply,
-				options: { mutation: boolean; stepUp: boolean }): Promise<AuthenticatedContext | null> => {
+				options: { mutation: boolean; stepUp: boolean; csrf?: string }): Promise<AuthenticatedContext | null> => {
 				if (!enabled()) {
 						reply.code(404).send({ error: "not_found" });
 						return null;
@@ -147,7 +163,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 						throw error;
 				}
 				if (options.mutation) {
-						const presented = request.headers[HAPI_CSRF_HEADER];
+						const presented = options.csrf ?? request.headers[HAPI_CSRF_HEADER];
 						try {
 								deps().sessions.verifyCsrfToken(session, typeof presented === "string" ? presented : "");
 						} catch {
@@ -174,6 +190,87 @@ export async function registerAccountAuthenticationMethodRoutes(
 				};
 		};
 
+		const linkVerified = async (session: HapiSession, verified: VerifiedFederatedIdentity, reply: FastifyReply,
+				rejectDuplicate = false) => {
+				const result = await deps().federation.linkExternalIdentity({
+						identitySubjectId: session.identitySubjectId,
+						provider: verified.provider,
+						providerIssuer: verified.providerIssuer,
+						providerSubject: verified.providerSubject,
+						providerClientContext: verified.audience,
+						evidenceReference: verified.evidenceReference,
+						correlationId: randomUUID()
+				});
+				switch (result.status) {
+						case "linked":
+								return true;
+						case "already_linked":
+								if (!rejectDuplicate) return true;
+								reply.code(409).send({ error: "provider_already_linked" });
+								return false;
+						case "conflict":
+								reply.code(409).send({ error: result.reason === "subject_provider_already_linked"
+										? "provider_already_linked" : "provider_identity_in_use" });
+								return false;
+						default:
+								reply.code(403).send({ error: "subject_not_eligible" });
+								return false;
+				}
+		};
+
+		const startLink = async (session: HapiSession, provider: ExternalIdentityProvider, reply: FastifyReply) => {
+				if (!verifierFor(provider)) {
+						reply.code(404).send({ error: "linking_disabled" });
+						return null;
+				}
+				const methods = await deps().federation.listAuthenticationMethods(session.identitySubjectId);
+				if (methods.some((method) => method.methodType === provider && method.status !== "revoked")) {
+						reply.code(409).send({ error: "provider_already_linked" });
+						return null;
+				}
+				return deps().transactions.create({
+						purpose: "link", provider, identitySubjectId: session.identitySubjectId, sessionId: session.id
+				});
+		};
+
+		app.get("/account/sign-in-methods", async (request, reply) => {
+				if (!featureFlags.isPersistentSessionsEnabled()) return reply.code(404).send({ error: "not_found" });
+				const context = await authenticate(request, reply, { mutation: true, stepUp: false, csrf: readCsrfCookie(request) });
+				if (!context) return reply;
+				const csrf = readCsrfCookie(request);
+				const { methods, recentAuthentication } = await listResponse(context.session);
+				const available = featureFlags.isGoogleFederationEnabled()
+						&& Boolean(authorizationFor("GOOGLE") && verifierFor("GOOGLE"));
+				const connected = methods.some(method => method.type === "GOOGLE");
+				const body = `<p>Your sign-in methods:</p><ul>${methods.map(method =>
+						`<li>${escapeHtml(method.type === "HAPI_EMAIL" ? "Email OTP" : method.type)}</li>`).join("")}</ul>` +
+						(!recentAuthentication.satisfied ? "<p>Sign in again before changing your sign-in methods.</p>" :
+						connected ? "<p>Google is connected to this HAPI ID.</p>" :
+						available ? `<form method="post" action="/account/sign-in-methods/google">${csrfField(csrf)}<button type="submit">Connect Google</button></form>` :
+						"<p>Google connection is unavailable.</p>");
+				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body,
+						formActionSelf: true });
+				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+						.header("X-Frame-Options", "DENY").header("Content-Security-Policy", page.contentSecurityPolicy)
+						.type("text/html; charset=utf-8").send(page.html);
+		});
+
+		app.post("/account/sign-in-methods/google", { bodyLimit: 4096 }, async (request, reply) => {
+				if (!featureFlags.isPersistentSessionsEnabled() || !featureFlags.isGoogleFederationEnabled()) {
+						return reply.code(404).send({ error: "not_found" });
+				}
+				const body = (request.body ?? {}) as Record<string, unknown>;
+				const context = await authenticate(request, reply, { mutation: true, stepUp: true,
+						csrf: typeof body.csrf === "string" ? body.csrf : "" });
+				if (!context) return reply;
+				const authorization = authorizationFor("GOOGLE");
+				if (!authorization) return reply.code(404).send({ error: "linking_disabled" });
+				const transaction = await startLink(context.session, "GOOGLE", reply);
+				if (!transaction) return reply;
+				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+						.redirect(authorization.buildAuthorizationUrl(transaction), 303);
+		});
+
 		app.get("/account/authentication-methods", async (request, reply) => {
 				const context = await authenticate(request, reply, { mutation: false, stepUp: false });
 				if (!context) return reply;
@@ -190,22 +287,11 @@ export async function registerAccountAuthenticationMethodRoutes(
 				}
 				// Linking a provider requires its server-side verifier to exist; a provider that is not
 				// configured for verification is indistinguishable from a disabled surface.
-				if (!deps().verifiers[provider]) {
-						return reply.code(404).send({ error: "linking_disabled" });
-				}
-				const methods = await deps().federation.listAuthenticationMethods(context.session.identitySubjectId);
-				if (methods.some((method) => method.methodType === provider && method.status !== "revoked")) {
-						return reply.code(409).send({ error: "provider_already_linked" });
-				}
 				// Single-use, short-TTL linking transaction bound to this exact subject AND session;
 				// state and nonce are server-generated and never influenced by the client.
-				const transaction = await deps().transactions.create({
-						purpose: "link",
-						provider,
-						identitySubjectId: context.session.identitySubjectId,
-						sessionId: context.session.id
-				});
-				const authorization = deps().authorization[provider];
+				const transaction = await startLink(context.session, provider, reply);
+				if (!transaction) return reply;
+				const authorization = authorizationFor(provider);
 				return {
 						transactionId: transaction.id,
 						nonce: transaction.nonce,
@@ -239,7 +325,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 						|| transaction.sessionId !== context.session.id) {
 						return reply.code(400).send({ error: "invalid_transaction" });
 				}
-				const verifier = deps().verifiers[transaction.provider];
+				const verifier = verifierFor(transaction.provider);
 				if (!verifier) {
 						return reply.code(404).send({ error: "linking_disabled" });
 				}
@@ -254,26 +340,8 @@ export async function registerAccountAuthenticationMethodRoutes(
 				if (verified.provider !== transaction.provider) {
 						return reply.code(400).send({ error: "provider_verification_failed" });
 				}
-				const result = await deps().federation.linkExternalIdentity({
-						identitySubjectId: context.session.identitySubjectId,
-						provider: verified.provider,
-						providerIssuer: verified.providerIssuer,
-						providerSubject: verified.providerSubject,
-						providerClientContext: verified.audience,
-						evidenceReference: verified.evidenceReference,
-						correlationId: randomUUID()
-				});
-				switch (result.status) {
-						case "linked":
-						case "already_linked":
-								return listResponse(context.session);
-						case "conflict":
-								// The owning subject is NEVER revealed.
-								return reply.code(409).send({ error: result.reason === "subject_provider_already_linked"
-										? "provider_already_linked" : "provider_identity_in_use" });
-						default:
-								return reply.code(403).send({ error: "subject_not_eligible" });
-				}
+				if (!await linkVerified(context.session, verified, reply)) return reply;
+				return listResponse(context.session);
 		});
 
 		app.delete("/account/authentication-methods/:externalIdentityId", async (request, reply) => {
@@ -382,4 +450,19 @@ export async function registerAccountAuthenticationMethodRoutes(
 						throw error;
 				}
 		});
+		return async (request, reply, transaction, verified) => {
+				if (!featureFlags.isPersistentSessionsEnabled() || !featureFlags.isGoogleFederationEnabled()) {
+						return reply.code(404).send({ error: "not_found" });
+				}
+				const context = await authenticate(request, reply, { mutation: true, stepUp: true, csrf: readCsrfCookie(request) });
+				if (!context) return reply;
+				if (transaction.purpose !== "link" || transaction.provider !== "GOOGLE" || verified.provider !== "GOOGLE"
+						|| transaction.sessionId !== context.session.id
+						|| transaction.identitySubjectId !== context.session.identitySubjectId) {
+						return reply.code(400).send({ error: "invalid_transaction" });
+				}
+				if (!await linkVerified(context.session, verified, reply, true)) return reply;
+				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+						.redirect("/account/sign-in-methods", 303);
+		};
 }
