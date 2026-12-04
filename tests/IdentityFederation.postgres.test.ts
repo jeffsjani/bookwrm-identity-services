@@ -107,6 +107,86 @@ describe.skipIf(!databaseUrl)("V2-B external identity linking (PostgreSQL integr
 				expect(audit.rows[0].provider_subject_ref).not.toContain(`apple-${subjectId}`);
 		});
 
+		it("links Google to the existing HAPI subject and preserves unrelated identity data transactionally", async () => {
+				const subjectId = await createSubject();
+				const unrelatedSubjectId = await createSubject();
+				const subjectBefore = await subjects.findById(subjectId);
+				const unrelatedBefore = await subjects.findById(unrelatedSubjectId);
+				const unrelatedRows = async () => ({
+						subjects: (await pool.query("SELECT * FROM identity_subjects ORDER BY id")).rows,
+						tenants: (await pool.query("SELECT * FROM tenants ORDER BY id")).rows,
+						applications: (await pool.query("SELECT * FROM applications ORDER BY id")).rows,
+						clients: (await pool.query("SELECT * FROM oidc_clients ORDER BY id")).rows
+				});
+				const before = await unrelatedRows();
+				const providerSubject = `google-existing-${randomUUID()}`;
+				const linked = await service.linkExternalIdentity({
+						identitySubjectId: subjectId, provider: "GOOGLE",
+						providerIssuer: GOOGLE_ISSUER, providerSubject, correlationId: randomUUID()
+				});
+
+				expect(linked.status).toBe("linked");
+				expect((await pool.query(
+						"SELECT identity_subject_id FROM external_identities WHERE provider = 'GOOGLE' AND provider_issuer = $1 AND provider_subject = $2 AND status = 'linked'",
+						[GOOGLE_ISSUER, providerSubject])).rows).toEqual([{ identity_subject_id: subjectId }]);
+				expect((await subjects.findById(subjectId))).toEqual(subjectBefore);
+				expect(await subjects.findById(unrelatedSubjectId)).toEqual(unrelatedBefore);
+				expect(await unrelatedRows()).toEqual(before);
+
+				const retry = await service.linkExternalIdentity({
+						identitySubjectId: subjectId, provider: "GOOGLE",
+						providerIssuer: GOOGLE_ISSUER, providerSubject, correlationId: randomUUID()
+				});
+				expect(retry.status).toBe("already_linked");
+				expect((await pool.query(
+						"SELECT id FROM external_identities WHERE provider = 'GOOGLE' AND provider_issuer = $1 AND provider_subject = $2 AND status = 'linked'",
+						[GOOGLE_ISSUER, providerSubject])).rows).toHaveLength(1);
+
+				if (linked.status !== "linked") throw new Error("Google fixture link failed");
+				const unlinked = await service.unlinkExternalIdentity({
+						identitySubjectId: subjectId, externalIdentityId: linked.externalIdentity.id
+				});
+				expect(unlinked.status).toBe("unlinked");
+				expect(await subjects.findById(subjectId)).toEqual(subjectBefore);
+
+				const failedProviderSubject = `google-rollback-${randomUUID()}`;
+				const suffix = randomUUID().replaceAll("-", "");
+				const functionName = `hapi_fail_google_link_${suffix}`;
+				const triggerName = `hapi_fail_google_link_${suffix}`;
+				await pool.query(`CREATE FUNCTION ${functionName}() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.identity_subject_id = '${subjectId}' AND NEW.method_type = 'GOOGLE' THEN
+							RAISE EXCEPTION 'synthetic Google authentication-method failure';
+						END IF;
+						RETURN NEW;
+					END
+				$$`);
+				try {
+						await pool.query(`CREATE TRIGGER ${triggerName} BEFORE INSERT ON identity_authentication_methods
+								FOR EACH ROW EXECUTE FUNCTION ${functionName}()`);
+						const auditCountBefore = await pool.query(
+								"SELECT count(*)::int AS count FROM identity_link_audit WHERE identity_subject_id = $1",
+								[subjectId]);
+						await expect(service.linkExternalIdentity({
+								identitySubjectId: subjectId, provider: "GOOGLE",
+								providerIssuer: GOOGLE_ISSUER, providerSubject: failedProviderSubject,
+								correlationId: randomUUID()
+						})).rejects.toThrow("synthetic Google authentication-method failure");
+						expect((await pool.query(
+								"SELECT id FROM external_identities WHERE provider = 'GOOGLE' AND provider_subject = $1",
+								[failedProviderSubject])).rows).toHaveLength(0);
+						expect((await pool.query(
+								"SELECT id FROM identity_authentication_methods WHERE identity_subject_id = $1 AND method_type = 'GOOGLE' AND status <> 'revoked'",
+								[subjectId])).rows).toHaveLength(0);
+						expect((await pool.query(
+								"SELECT count(*)::int AS count FROM identity_link_audit WHERE identity_subject_id = $1",
+								[subjectId])).rows).toEqual(auditCountBefore.rows);
+				} finally {
+						await pool.query(`DROP TRIGGER IF EXISTS ${triggerName} ON identity_authentication_methods`);
+						await pool.query(`DROP FUNCTION IF EXISTS ${functionName}()`);
+				}
+		});
+
 		it("enforces active provider-identity uniqueness at the database level", async () => {
 				const subjectId = await createSubject();
 				const otherSubjectId = await createSubject();
