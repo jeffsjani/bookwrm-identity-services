@@ -93,6 +93,7 @@ export class GoogleIdentityTokenVerifier {
 								issuer: [GOOGLE_ISSUER, GOOGLE_LEGACY_ISSUER],
 								audience: [...this.audiences],
 								algorithms: ["RS256"],
+								requiredClaims: ["exp"],
 								clockTolerance: this.clockToleranceSeconds,
 								currentDate: this.now()
 						});

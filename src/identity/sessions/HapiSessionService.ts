@@ -16,6 +16,7 @@ import { PostgresHapiSessionRepository } from "./PostgresHapiSessionRepository.j
 // domain or path, and never crosses origins. SameSite=Lax blocks cross-site POSTs while keeping
 // top-level OIDC redirect navigation working.
 export const HAPI_SESSION_COOKIE = "__Host-hapi_sid";
+export const HAPI_CSRF_COOKIE = "__Host-hapi_csrf";
 
 const SESSION_SECRET_BYTES = 32;
 const CSRF_SECRET_BYTES = 32;
@@ -65,6 +66,7 @@ export type EstablishedHapiSession = {
 		sessionToken: string;
 		csrfToken: string;
 		setCookie: string;
+		csrfCookie: string;
 };
 
 export function hashSessionToken(token: string): string {
@@ -123,7 +125,8 @@ export class HapiSessionService {
 						session,
 						sessionToken,
 						csrfToken,
-						setCookie: this.buildSessionCookie(sessionToken, absoluteExpiresAt, at)
+						setCookie: this.buildSessionCookie(sessionToken, absoluteExpiresAt, at),
+						csrfCookie: `${HAPI_CSRF_COOKIE}=${csrfToken}; Path=/; Max-Age=${Math.max(0, Math.floor((absoluteExpiresAt.getTime() - at.getTime()) / 1000))}; HttpOnly; Secure; SameSite=Lax`
 				};
 		}
 

@@ -29,7 +29,7 @@ import {
 } from "../src/identity/federation/FederatedAuthorizationService.js";
 import { FederationTransactionStore } from "../src/identity/federation/FederationTransactionStore.js";
 import { FederatedIdentityResolutionService } from "../src/identity/federation/FederatedIdentityResolutionService.js";
-import { HapiSessionService, HAPI_SESSION_COOKIE, hashSessionToken } from "../src/identity/sessions/HapiSessionService.js";
+import { HapiSessionService, HAPI_SESSION_COOKIE, HAPI_CSRF_COOKIE, hashSessionToken } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import type { AuthenticationMethod } from "../src/models/Application.js";
 import { ensureOidcTestEnvironment, pkceChallengeFromVerifier } from "./oidcTestHarness.js";
@@ -48,6 +48,7 @@ import { RegistrationService } from "../src/registration/RegistrationService.js"
 import { getRedisClient, oidcRedisKey } from "../src/oidc/infrastructure/RedisInfrastructure.js";
 import pg from "pg";
 import { PostgresExternalIdentityRepository } from "../src/identity/PostgresExternalIdentityRepository.js";
+import { registerAccountAuthenticationMethodRoutes } from "../src/routes/accountAuthenticationMethods.js";
 
 // HAPI ID V2-D Phases 4/6: HAPI-hosted Apple/Google Universal Login certification. Every provider
 // artifact (keys, codes, tokens, endpoints) is synthetic; no live provider is ever contacted.
@@ -202,6 +203,11 @@ async function federatedFixture(options: {
 		stream: new Writable({ write(chunk, _encoding, done) { logs.push(String(chunk)); done(); } }),
 		serializers: { req: serializeRequestForLog } } });
 	await app.register(formbody);
+	const linkCallback = await registerAccountAuthenticationMethodRoutes(app, {
+		sessions, federation, transactions, authorization: { GOOGLE: google },
+		verifiers: { GOOGLE: new GoogleIdentityTokenVerifier({ expectedAudiences: [GOOGLE_CLIENT], jwks: googleJwks }) }
+	});
+	oidc.configureGoogleLinkCallback(linkCallback);
 	await oidc.registerEndpoints(app);
 	await app.ready();
 
@@ -328,11 +334,207 @@ function decodeJwt(token: string): Record<string, unknown> {
 afterEach(() => {
 	setFlags({ HAPI_UNIVERSAL_LOGIN_ENABLED: undefined, HAPI_APPLE_FEDERATION_ENABLED: undefined,
 		HAPI_GOOGLE_FEDERATION_ENABLED: undefined, HAPI_PERSISTENT_SESSIONS_ENABLED: undefined,
-		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined });
+		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined });
 	vi.restoreAllMocks();
 });
 
 describe("V2-D federated Universal Login (synthetic providers)", () => {
+	it("links Google after email OTP and signs back in with the unchanged HAPI subject", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const interaction = await beginInteraction(f, "email-link-verifier");
+			expect((await startLinkEmail(f, interaction, email.email)).statusCode).toBe(303);
+			const completed = await submitLinkCode(f, interaction, email.delivery.messages[0].code, false);
+			expect(completed.statusCode, completed.body).toBe(303);
+			const emailToken = await exchangeCode(f, completed.headers.location as string, "email-link-verifier");
+			expect(decodeJwt(emailToken.json().id_token).sub).toBe(email.subject.oidcSubject);
+			const session = cookieFrom(completed, HAPI_SESSION_COOKIE);
+			const csrf = cookieFrom(completed, HAPI_CSRF_COOKIE);
+			expect(session).toBeTruthy();
+			expect(csrf).toBeTruthy();
+			const cookie = `${HAPI_SESSION_COOKIE}=${session}; ${HAPI_CSRF_COOKIE}=${csrf}`;
+			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(page.statusCode, page.body).toBe(200);
+			expect(page.body).toContain("Email OTP");
+			expect(page.body).toContain("Connect Google");
+			expect(page.headers["content-security-policy"]).toContain("form-action 'self' https://accounts.google.com");
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: "invalid" }, cookie) })).statusCode).toBe(403);
+			const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: csrf! }, cookie) });
+			expect(started.statusCode, started.body).toBe(303);
+			const authorization = new URL(started.headers.location as string);
+			const state = authorization.searchParams.get("state")!;
+			const nonce = authorization.searchParams.get("nonce")!;
+			const code = `provider-code-${randomUUID()}`;
+			f.codes.set(code, { provider: "GOOGLE", nonce });
+			const callbackUrl = `/federation/google/callback?${new URLSearchParams({ state, code })}`;
+			const linked = await f.app.inject({ method: "GET", url: callbackUrl, headers: { cookie } });
+			expect(linked.statusCode, linked.body).toBe(303);
+			expect(linked.headers.location).toBe("/account/sign-in-methods");
+			expect((await f.app.inject({ method: "GET", url: callbackUrl, headers: { cookie } })).statusCode).toBe(400);
+			expect(await f.subjects.list()).toHaveLength(1);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+			expect((await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } })).body)
+				.toContain("Google is connected");
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: csrf! }, cookie) })).statusCode).toBe(409);
+			const returning = await beginInteraction(f, "google-link-verifier");
+			const google = await launchProvider(f, returning, "GOOGLE");
+			const signedIn = await f.app.inject({ method: "GET",
+				url: `/federation/google/callback?${new URLSearchParams({ state: google.state, code: google.code })}` });
+			expect(signedIn.statusCode, signedIn.body).toBe(303);
+			const token = await exchangeCode(f, signedIn.headers.location as string, "google-link-verifier");
+			expect(token.statusCode, token.body).toBe(200);
+			expect(decodeJwt(token.json().id_token).sub).toBe(email.subject.oidcSubject);
+			expect(await f.subjects.list()).toHaveLength(1);
+			const [external] = await f.federation.listExternalIdentities(email.subject.id);
+			const unlinked = await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${external.id}`,
+				headers: { cookie, "x-hapi-csrf": csrf! } });
+			expect(unlinked.statusCode, unlinked.body).toBe(200);
+			expect(unlinked.json().methods.map((method: { type: string }) => method.type)).toEqual(["HAPI_EMAIL"]);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+		} finally { await f.app.close(); }
+	});
+
+	it("rejects Google callbacks without the initiating session or with a bad nonce", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL" });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			expect((await f.app.inject({ method: "GET", url: "/account/sign-in-methods" })).statusCode).toBe(401);
+			for (const scenario of ["missing-session", "wrong-session", "wrong-csrf", "wrong-nonce"] as const) {
+				const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+					...form({ csrf: session.csrfToken }, cookie) });
+				expect(started.statusCode, started.body).toBe(303);
+				const authorization = new URL(started.headers.location as string);
+				const code = `provider-code-${randomUUID()}`;
+				f.codes.set(code, { provider: "GOOGLE", nonce: scenario === "wrong-nonce" ? "wrong" : authorization.searchParams.get("nonce")! });
+				const otherSession = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL" });
+				const otherCookie = `${HAPI_SESSION_COOKIE}=${otherSession.sessionToken}; ${HAPI_CSRF_COOKIE}=${otherSession.csrfToken}`;
+				const callback = await f.app.inject({ method: "GET",
+					url: `/federation/google/callback?${new URLSearchParams({ state: authorization.searchParams.get("state")!, code })}`,
+					headers: scenario === "missing-session" ? {} : { cookie: scenario === "wrong-csrf"
+						? `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=wrong`
+						: scenario === "wrong-session" ? otherCookie : cookie } });
+				expect(callback.statusCode).toBe(scenario === "missing-session" ? 401 : scenario === "wrong-csrf" ? 403 : 400);
+			}
+			expect(await f.federation.listExternalIdentities(email.subject.id)).toHaveLength(0);
+			const stale = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL",
+				authenticatedAt: new Date(Date.now() - 601_000).toISOString() });
+			const staleCookie = `${HAPI_SESSION_COOKIE}=${stale.sessionToken}; ${HAPI_CSRF_COOKIE}=${stale.csrfToken}`;
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: stale.csrfToken }, staleCookie) })).statusCode).toBe(428);
+		} finally { await f.app.close(); }
+	});
+
+	it("refuses a Google identity owned by another member and concurrent duplicate links", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const other = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(), primaryProvider: "HAPI_EMAIL",
+				primaryProviderSubject: "other@example.test", emailVerified: true, status: "ACTIVE" });
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL" });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			const start = async () => {
+				const response = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+					...form({ csrf: session.csrfToken }, cookie) });
+				expect(response.statusCode, response.body).toBe(303);
+				const url = new URL(response.headers.location as string);
+				const code = `provider-code-${randomUUID()}`;
+				f.codes.set(code, { provider: "GOOGLE", nonce: url.searchParams.get("nonce")! });
+				return `/federation/google/callback?${new URLSearchParams({ state: url.searchParams.get("state")!, code })}`;
+			};
+			await f.federation.linkExternalIdentity({ identitySubjectId: other.id, provider: "GOOGLE",
+				providerIssuer: GOOGLE_ISSUER, providerSubject: f.identities.GOOGLE.sub });
+			const conflict = await f.app.inject({ method: "GET", url: await start(), headers: { cookie } });
+			expect(conflict.statusCode).toBe(409);
+			expect(conflict.json().error).toBe("provider_identity_in_use");
+			expect(conflict.body).not.toContain(other.id);
+			expect(await f.federation.listExternalIdentities(email.subject.id)).toHaveLength(0);
+			f.identities.GOOGLE.sub = "different-google-subject";
+			const first = await start();
+			const second = await start();
+			expect((await f.app.inject({ method: "GET", url: first, headers: { cookie } })).statusCode).toBe(303);
+			const duplicate = await f.app.inject({ method: "GET", url: second, headers: { cookie } });
+			expect(duplicate.statusCode).toBe(409);
+			expect(duplicate.json().error).toBe("provider_already_linked");
+			expect(await f.subjects.list()).toHaveLength(2);
+		} finally { await f.app.close(); }
+	});
+
+	it("keeps the management page and Google initiation behind their feature flags", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL" });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			for (const flag of ["HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED"]) {
+				setFlags({ [flag]: false });
+				expect((await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } })).statusCode).toBe(404);
+				setFlags({ [flag]: true });
+			}
+			setFlags({ HAPI_GOOGLE_FEDERATION_ENABLED: false });
+			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(page.statusCode).toBe(200);
+			expect(page.body).not.toContain("Connect Google");
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: session.csrfToken }, cookie) })).statusCode).toBe(404);
+		} finally { await f.app.close(); }
+	});
+
+	it("limits PostgreSQL Google linking writes to the identity, method, and audit records", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		const pool = new pg.Pool();
+		try {
+			const email = await enableEmail(f);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id, authenticationMethod: "HAPI_EMAIL" });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			const client = Object.assign(new pg.Client(), { release: vi.fn() });
+			const statements: string[] = [];
+			vi.spyOn(pool, "connect").mockResolvedValue(client);
+			vi.spyOn(client, "query").mockImplementation(async (text, values) => {
+				if (typeof text !== "string") throw new Error("unexpected query");
+				const statement = text.trim();
+				statements.push(statement);
+				if (statement.includes("FROM identity_subjects")) {
+					return { rows: [{ id: email.subject.id, status: "ACTIVE", primary_provider: "HAPI_EMAIL", email_verified: true }] };
+				}
+				if (statement.startsWith("INSERT INTO external_identities")) {
+					const now = new Date();
+					return { rows: [{ id: values![0], identity_subject_id: values![1], provider: values![2],
+						provider_issuer: values![3], provider_subject: values![4], provider_client_context: values![5],
+						status: "linked", linked_at: now, revoked_at: null, last_authenticated_at: null, created_at: now, updated_at: now }] };
+				}
+				return { rows: [] };
+			});
+			const postgres = new PostgresExternalIdentityRepository(pool);
+			vi.spyOn(f.externalRepository, "link").mockImplementation(command => postgres.link(command));
+			const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/google",
+				...form({ csrf: session.csrfToken }, cookie) });
+			const url = new URL(started.headers.location as string);
+			const code = `provider-code-${randomUUID()}`;
+			f.codes.set(code, { provider: "GOOGLE", nonce: url.searchParams.get("nonce")! });
+			const callback = await f.app.inject({ method: "GET", headers: { cookie },
+				url: `/federation/google/callback?${new URLSearchParams({ state: url.searchParams.get("state")!, code })}` });
+			expect(callback.statusCode, callback.body).toBe(303);
+			const writes = statements.filter(sql => /^(INSERT|UPDATE|DELETE)\b/i.test(sql));
+			expect(writes.map(sql => /^INSERT INTO (\w+)/.exec(sql)?.[1]))
+				.toEqual(["external_identities", "identity_authentication_methods", "identity_link_audit"]);
+		} finally { await pool.end(); await f.app.close(); }
+	});
 	it("offers enrollment after Apple linking has committed and completes as the email-authenticated subject", async () => {
 		const f = await federatedFixture({ flags: { HAPI_PASSKEY_AUTHENTICATION_ENABLED: true } });
 		try {

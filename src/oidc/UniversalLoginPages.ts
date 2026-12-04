@@ -20,7 +20,7 @@ function render(title: string, heading: string, body: string, script?: string, b
 
 const heading = (tenantName?: string) => tenantName ? `Sign in to ${tenantName}` : "Sign in";
 
-export function chooserPage(input: { tenantName?: string; clientId?: string; csrf: string; emailAvailable: boolean; faceAvailable?: boolean; appleAvailable?: boolean; googleAvailable?: boolean; passkeyAvailable?: boolean; continueAs?: string; error?: string }): RenderedLoginPage {
+export function chooserPage(input: { tenantName?: string; clientId?: string; csrf: string; emailAvailable: boolean; faceAvailable?: boolean; appleAvailable?: boolean; googleAvailable?: boolean; passkeyAvailable?: boolean; continueAs?: string; manageSignIn?: boolean; error?: string }): RenderedLoginPage {
 	const brand = brandForClient(input.clientId);
 	// Bookwrm Face is not certified for this release. A future caller must establish
 	// client/release capability and returning-user enrollment before opting in.
@@ -28,6 +28,7 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 	// V2-D: an existing valid HAPI session lets the returning user continue without re-authenticating.
 	const continueAs = input.continueAs
 		? `<form method="post" action="/login/continue">${csrfField(input.csrf)}<button type="submit">Continue as ${escapeHtml(input.continueAs)}</button></form>` : "";
+	const manage = input.manageSignIn ? `<p><a href="/account/sign-in-methods">Manage Sign-In Methods</a></p>` : "";
 	const email = input.emailAvailable
 		? `<form method="get" action="/login/email"><button type="submit"${continueAs ? ' class="secondary"' : ""}>${brand && !faceAvailable && !input.appleAvailable && !input.googleAvailable && !input.passkeyAvailable && !continueAs ? "Continue" : "Continue with Email"}</button></form>` : "";
 	// V2-D federated sign-in launches: server-side POSTs that mint the provider transaction; the
@@ -69,10 +70,10 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 			body: `${alert(input.error)}<p>${brand ? "Let's get you securely into your account." : "Choose how you want to sign in."}</p>
 ${continueAs}${email}<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="secondary">Continue with Passkey</button>
 <button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button></form>
-<p id="passkey-login-status" role="status" aria-live="polite"></p>${apple}${google}${face}`, script, brand, connectSelf: true });
+<p id="passkey-login-status" role="status" aria-live="polite"></p>${apple}${google}${face}${manage}`, script, brand, connectSelf: true });
 	}
 	return render(heading(input.tenantName), brand ? `Welcome to ${brand.brandName}` : heading(input.tenantName), `${alert(input.error)}
-<p>${brand ? "Let's get you securely into your account." : "Choose how you want to sign in."}</p>${continueAs}${email}${apple}${google}${face}`,
+<p>${brand ? "Let's get you securely into your account." : "Choose how you want to sign in."}</p>${continueAs}${email}${apple}${google}${face}${manage}`,
 		undefined, brand);
 }
 
