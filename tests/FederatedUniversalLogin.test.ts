@@ -332,6 +332,7 @@ function decodeJwt(token: string): Record<string, unknown> {
 }
 
 afterEach(() => {
+	delete process.env.HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS;
 	setFlags({ HAPI_UNIVERSAL_LOGIN_ENABLED: undefined, HAPI_APPLE_FEDERATION_ENABLED: undefined,
 		HAPI_GOOGLE_FEDERATION_ENABLED: undefined, HAPI_PERSISTENT_SESSIONS_ENABLED: undefined,
 		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined });
@@ -829,6 +830,26 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 		// The link records the authentication.
 		const identities = await f.federation.listExternalIdentities(subject.id);
 		expect(identities[0].lastAuthenticatedAt).toBeDefined();
+	});
+
+	it("refuses to create a subject for an unlinked Google identity on a link-only client", async () => {
+		const f = await federatedFixture();
+		process.env.HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS = ` other-client , ${CLIENT_ID}`;
+		configuration.reload();
+		const before = (await f.subjects.list()).length;
+		const interaction = await beginInteraction(f, "verifier-link-only");
+		const { state, code } = await launchProvider(f, interaction, "GOOGLE");
+		const callback = await f.app.inject({ method: "GET",
+			url: `/federation/google/callback?state=${encodeURIComponent(state)}&code=${encodeURIComponent(code)}` });
+		expect(callback.statusCode, callback.body).toBe(403);
+		expect(callback.body).not.toContain("isn't connected to an account here yet");
+		expect(callback.headers.location).toBeUndefined();
+		// Forged completion cannot register: no federated identity was persisted on the interaction.
+		const forged = await f.app.inject({ method: "POST", url: "/login/federated/complete",
+			...form({ csrf: interaction.csrf, choice: "create" }, interaction.cookie) });
+		expect(forged.statusCode).not.toBe(303);
+		expect(forged.headers.location).toBeUndefined();
+		expect((await f.subjects.list()).length).toBe(before);
 	});
 
 	it("offers explicit account choice for an unknown provider identity and registers a NEW subject on consent", async () => {
