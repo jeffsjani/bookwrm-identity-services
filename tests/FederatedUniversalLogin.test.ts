@@ -340,6 +340,8 @@ function decodeJwt(token: string): Record<string, unknown> {
 
 afterEach(() => {
 	delete process.env.HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS;
+	delete process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS;
+	delete process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS;
 	setFlags({ HAPI_UNIVERSAL_LOGIN_ENABLED: undefined, HAPI_APPLE_FEDERATION_ENABLED: undefined,
 		HAPI_GOOGLE_FEDERATION_ENABLED: undefined, HAPI_PERSISTENT_SESSIONS_ENABLED: undefined,
 		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined });
@@ -1005,6 +1007,51 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 		expect(forged.statusCode).not.toBe(303);
 		expect(forged.headers.location).toBeUndefined();
 		expect((await f.subjects.list()).length).toBe(before);
+	});
+
+	it("on an Apple link-only client links only the allowlisted existing account and never registers", async () => {
+		const f = await federatedFixture();
+		const email = await enableEmail(f);
+		process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = ` other-client , ${CLIENT_ID}`;
+		process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = ` ${email.email.toUpperCase()} `;
+		configuration.reload();
+		const before = (await f.subjects.list()).length;
+		const interaction = await beginInteraction(f, "verifier-apple-link-only");
+		const { state, code } = await launchProvider(f, interaction, "APPLE");
+		const callback = await appleCallback(f, { state, code });
+		expect(callback.statusCode, callback.body).toBe(200);
+		expect(callback.body).not.toContain("Create a new account");
+		const forged = await f.app.inject({ method: "POST", url: "/login/federated/complete",
+			...form({ csrf: interaction.csrf, choice: "create" }, interaction.cookie) });
+		expect(forged.statusCode).toBe(403);
+		expect(forged.headers.location).toBeUndefined();
+		expect((await f.subjects.list()).length).toBe(before);
+		const selected = await f.app.inject({ method: "POST", url: "/login/federated/complete",
+			...form({ csrf: interaction.csrf, choice: "email" }, interaction.cookie) });
+		expect(selected.statusCode).toBe(303);
+		expect((await startLinkEmail(f, interaction, email.email)).statusCode).toBe(303);
+		const completed = await submitLinkCode(f, interaction, email.delivery.messages[0].code);
+		expect(completed.statusCode, completed.body).toBe(303);
+		expect(await f.federation.listExternalIdentities(email.subject.id)).toMatchObject([{
+			provider: "APPLE", providerSubject: f.identities.APPLE.sub, status: "linked" }]);
+		expect((await f.subjects.list()).length).toBe(before);
+	});
+
+	it("refuses to link Apple to a non-allowlisted account on a link-only client, including with an empty allowlist", async () => {
+		for (const allowed of ["someone-else@example.test", ""]) {
+			const f = await federatedFixture();
+			const email = await enableEmail(f);
+			process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = CLIENT_ID;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = allowed;
+			configuration.reload();
+			const interaction = await beginInteraction(f, "verifier-apple-not-allowed");
+			await chooseAppleEmail(f, interaction);
+			await startLinkEmail(f, interaction, email.email);
+			const result = await submitLinkCode(f, interaction, email.delivery.messages[0].code);
+			expect(result.statusCode).toBe(409);
+			expect(result.headers.location).toBeUndefined();
+			expect(await f.federation.listExternalIdentities(email.subject.id)).toHaveLength(0);
+		}
 	});
 
 	it("offers explicit account choice for an unknown provider identity and registers a NEW subject on consent", async () => {
