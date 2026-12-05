@@ -80,14 +80,14 @@ ${continueAs}${email}<form id="passkey-login">${csrfField(input.csrf)}<button id
 // V2-D: explicit account resolution after a server-verified Apple/Google authentication whose
 // provider identity is not linked to any HAPI account. Creating a new account and signing in with
 // email are both explicit user choices -- there is no automatic email-based resolution.
-export function federatedAccountChoicePage(input: { tenantName?: string; clientId?: string; csrf: string; provider: "APPLE" | "GOOGLE"; email?: string; error?: string }): RenderedLoginPage {
+export function federatedAccountChoicePage(input: { tenantName?: string; clientId?: string; csrf: string; provider: "APPLE" | "GOOGLE"; email?: string; linkOnly?: boolean; error?: string }): RenderedLoginPage {
 	const brand = brandForClient(input.clientId);
 	const providerName = input.provider === "APPLE" ? "Apple" : "Google";
 	const contact = input.email ? ` (${escapeHtml(input.email)})` : "";
 	return render(heading(input.tenantName), "Finish setting up your account", `${alert(input.error)}
 <p>Your ${providerName} sign-in${contact} isn't connected to an account here yet.</p>
-<form method="post" action="/login/federated/complete">${csrfField(input.csrf)}<input type="hidden" name="choice" value="create">
-<button type="submit">Create a new account</button></form>
+${input.linkOnly ? "" : `<form method="post" action="/login/federated/complete">${csrfField(input.csrf)}<input type="hidden" name="choice" value="create">
+<button type="submit">Create a new account</button></form>`}
 <form method="post" action="/login/federated/complete">${csrfField(input.csrf)}<input type="hidden" name="choice" value="email">
 <button type="submit" class="secondary">I already have an account — sign in with email</button></form>
 <p>${input.provider === "APPLE" ? "Verify your existing account by email, then confirm that you want to connect Apple." : "After signing in with email you can connect Google from your account's sign-in settings."}</p>`,

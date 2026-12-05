@@ -63,6 +63,25 @@ export class FeatureFlagService {
 				const raw = configuration.get("HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS") ?? "";
 				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(clientId);
 		}
+
+		// Apple restricted certification mode: on listed OIDC clients, link only to an existing
+		// HAPI account whose verified email AND permanent sub are both explicitly allowlisted.
+		isAppleLinkOnlyClient(clientId: string): boolean {
+				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_CLIENT_IDS") ?? "";
+				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(clientId);
+		}
+
+		isAppleLinkAllowedEmail(email: string | undefined): boolean {
+				if (!email) return false;
+				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS") ?? "";
+				return raw.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).includes(email.trim().toLowerCase());
+		}
+
+		isAppleLinkAllowedSubject(subject: string | undefined): boolean {
+				if (!subject) return false;
+				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS") ?? "";
+				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(subject);
+		}
 }
 
 export const featureFlags = new FeatureFlagService();

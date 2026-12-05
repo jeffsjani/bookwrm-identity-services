@@ -267,7 +267,7 @@ export class OIDCService {
 		private sessionService?: HapiSessionService;
 		private appleFederation?: FederatedAuthorizationService;
 		private googleFederation?: FederatedAuthorizationService;
-		private googleLinkCallback?: (request: FastifyRequest, reply: FastifyReply, transaction: FederationTransaction,
+		private federatedLinkCallback?: (request: FastifyRequest, reply: FastifyReply, transaction: FederationTransaction,
 				verified: VerifiedFederatedIdentity) => Promise<FastifyReply>;
 		private readonly metrics: OIDCMetrics = {
 				authorizationRequests: 0,
@@ -307,8 +307,12 @@ export class OIDCService {
 				this.emailAuthentication = handoff;
 		}
 
-		configureGoogleLinkCallback(callback: NonNullable<OIDCService["googleLinkCallback"]>): void {
-				this.googleLinkCallback = callback;
+		configureFederatedLinkCallback(callback: NonNullable<OIDCService["federatedLinkCallback"]>): void {
+				this.federatedLinkCallback = callback;
+		}
+
+		appleAuthorizationForLinking(): FederatedAuthorizationService | null {
+				return this.federatedService("APPLE");
 		}
 
 		googleAuthorizationForLinking(): FederatedAuthorizationService | null {
@@ -2056,6 +2060,12 @@ export class OIDCService {
 										const federation = verifiedInteraction.federation!;
 										if (verification.mode !== "AUTHENTICATION") throw new EmailAuthenticationError();
 										await requireApplicationMethod(verifiedInteraction.clientId, this.clientAuthority, "EXTERNAL_OIDC");
+										if (featureFlags.isAppleLinkOnlyClient(verifiedInteraction.clientId)
+												&& (!featureFlags.isAppleLinkAllowedEmail(principal.email)
+														|| !featureFlags.isAppleLinkAllowedSubject(principal.sub))) {
+												logLogin(request, "universal_login_federated_apple_link", verifiedInteraction, startedAt, false, "apple_link_account_not_allowed");
+												return false;
+										}
 										const linked = await this.getFederationResolution().linkExisting(principal.id, {
 												provider: federation.provider, providerIssuer: federation.providerIssuer,
 												providerSubject: federation.providerSubject, audience: federation.audience,
@@ -2252,8 +2262,10 @@ export class OIDCService {
 								return expired(reply);
 						}
 						const { transaction, verified } = outcome;
-						if (provider === "GOOGLE" && transaction.purpose === "link" && this.googleLinkCallback) {
-								return this.googleLinkCallback(request, reply, transaction, verified);
+						if (transaction.purpose === "link" && this.federatedLinkCallback
+								&& (provider === "GOOGLE" || (featureFlags.isAccountLinkingApiEnabled()
+										&& featureFlags.isPersistentSessionsEnabled()))) {
+								return this.federatedLinkCallback(request, reply, transaction, verified);
 						}
 						if (transaction.purpose !== "login" || !transaction.interactionHandle) return expired(reply);
 						const interaction = await this.interactions.find(transaction.interactionHandle);
@@ -2290,6 +2302,7 @@ export class OIDCService {
 								return send(reply, 200, federatedAccountChoicePage({
 										tenantName: interaction.binding?.tenantName, clientId: interaction.clientId,
 										csrf: interaction.csrf, provider,
+										...(provider === "APPLE" && featureFlags.isAppleLinkOnlyClient(interaction.clientId) ? { linkOnly: true } : {}),
 										...(verified.email !== undefined && !verified.isPrivateRelayEmail ? { email: verified.email } : {}) }));
 						}
 						try {
@@ -2351,6 +2364,11 @@ export class OIDCService {
 								const flow = `universal_login_federated_${federation.provider.toLowerCase()}_register`;
 								if (federation.provider === "GOOGLE" && featureFlags.isGoogleLinkOnlyClient(interaction.clientId)) {
 										logLogin(request, flow, interaction, startedAt, false, "google_unlinked_link_only");
+										return reply.code(403).send({ error: "registration_not_allowed" });
+								}
+								if (federation.provider === "APPLE" && featureFlags.isAppleLinkOnlyClient(interaction.clientId)
+										&& loaded.body.choice !== "email") {
+										logLogin(request, flow, interaction, startedAt, false, "apple_unlinked_link_only");
 										return reply.code(403).send({ error: "registration_not_allowed" });
 								}
 								const choice = loaded.body.choice;

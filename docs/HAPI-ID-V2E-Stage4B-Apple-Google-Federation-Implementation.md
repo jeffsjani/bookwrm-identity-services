@@ -207,6 +207,29 @@ APPLE_REDIRECT_URI=https://id-staging.hapiinc.com/federation/apple/callback
 
 Never commit or log the Apple private key. Keep the provider flag false until activation approval.
 
+### Apple connection to an existing HAPI ID
+
+The authenticated `/account/sign-in-methods` page supports Connect Apple and confirmed
+Disconnect Apple through the existing account-linking API. Connection requires a fresh
+Email OTP-authenticated HAPI session, session-bound single-use state, Apple token verification,
+and the same recently authenticated session; the cross-site Apple `form_post` callback does not
+rely on SameSite cookies. Disconnect retains the permanent HAPI subject and Email OTP recovery,
+and the existing last-method check remains authoritative.
+
+For a restricted certification client, set all three allowlists:
+
+```text
+HAPI_APPLE_LINK_ONLY_CLIENT_IDS=<exact sandbox OIDC client id>
+HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS=<exact verified HAPI email>
+HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS=<exact permanent HAPI OIDC sub>
+```
+
+An unlinked Apple identity cannot register through that client, including forged registration
+completion. Existing-account linking fails closed unless both the verified HAPI email and exact
+permanent `sub` are allowlisted. Apple email, including private-relay email, is never used to
+select, merge, or authorize a HAPI account. Leave these values unset outside the approved
+restricted window.
+
 ## 9. Focused build and test results
 
 Changes made:

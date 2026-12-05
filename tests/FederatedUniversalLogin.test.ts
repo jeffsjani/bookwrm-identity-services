@@ -207,11 +207,20 @@ async function federatedFixture(options: {
 	await app.register(formbody);
 	let interactiveEmail: InteractiveEmailAuthentication | undefined;
 	const linkCallback = await registerAccountAuthenticationMethodRoutes(app, {
-		sessions, federation, transactions, authorization: { GOOGLE: google },
+		sessions, federation, transactions, authorization: { GOOGLE: google, APPLE: apple },
+		appleVerifiedAccountIdentity: async (identitySubjectId) => {
+			const subject = await subjects.findById(identitySubjectId);
+			return subject ? {
+				email: subject.email, emailVerified: subject.emailVerified, oidcSubject: subject.oidcSubject
+			} : undefined;
+		},
 		interactiveEmail: () => interactiveEmail,
-		verifiers: { GOOGLE: new GoogleIdentityTokenVerifier({ expectedAudiences: [GOOGLE_CLIENT], jwks: googleJwks }) }
+		verifiers: {
+			APPLE: new AppleIdentityTokenVerifier({ expectedAudiences: [APPLE_CLIENT], jwks: appleJwks }),
+			GOOGLE: new GoogleIdentityTokenVerifier({ expectedAudiences: [GOOGLE_CLIENT], jwks: googleJwks })
+		}
 	});
-	oidc.configureGoogleLinkCallback(linkCallback);
+	oidc.configureFederatedLinkCallback(linkCallback);
 	await oidc.registerEndpoints(app);
 	await app.ready();
 
@@ -340,6 +349,10 @@ function decodeJwt(token: string): Record<string, unknown> {
 
 afterEach(() => {
 	delete process.env.HAPI_GOOGLE_LINK_ONLY_CLIENT_IDS;
+	delete process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS;
+	delete process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS;
+	delete process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS;
+	configuration.reload();
 	setFlags({ HAPI_UNIVERSAL_LOGIN_ENABLED: undefined, HAPI_APPLE_FEDERATION_ENABLED: undefined,
 		HAPI_GOOGLE_FEDERATION_ENABLED: undefined, HAPI_PERSISTENT_SESSIONS_ENABLED: undefined,
 		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined });
@@ -405,6 +418,135 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 			expect((await f.federation.listLinkAudit(email.subject.id)).map(entry => [entry.action, entry.outcome]))
 				.toContainEqual(["UNLINK", "SUCCEEDED"]);
 			expect(email.register).not.toHaveBeenCalled();
+		} finally { await f.app.close(); }
+	});
+
+	it("connects and disconnects Apple from Manage Sign-In Methods without changing the HAPI subject or recovery method", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = CLIENT_ID;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = email.email;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS = email.subject.oidcSubject;
+			configuration.reload();
+			f.identities.APPLE.email = "opaque@privaterelay.appleid.com";
+			const relayOwner = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(),
+				primaryProvider: "HAPI_EMAIL", primaryProviderSubject: f.identities.APPLE.email,
+				email: f.identities.APPLE.email, emailVerified: true, status: "ACTIVE" });
+			const initialSubjectCount = (await f.subjects.list()).length;
+			const applicationBefore = await f.h1.applications.findById(f.applicationId);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(page.body).toContain("Connect Apple");
+			const start = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/apple",
+				...form({ csrf: session.csrfToken }, cookie) });
+			expect(start.statusCode, start.body).toBe(303);
+			const authorization = new URL(start.headers.location as string);
+			expect(authorization.searchParams.get("client_id")).toBe(APPLE_CLIENT);
+			expect(authorization.searchParams.get("response_mode")).toBe("form_post");
+			const state = authorization.searchParams.get("state")!;
+			const nonce = authorization.searchParams.get("nonce")!;
+			const code = `provider-code-${randomUUID()}`;
+			f.codes.set(code, { provider: "APPLE", nonce });
+			const callback = await appleCallback(f, { state, code });
+			expect(callback.statusCode, callback.body).toBe(303);
+			expect(callback.headers.location).toBe("/account/sign-in-methods");
+			const [identity] = await f.federation.listExternalIdentities(email.subject.id);
+			expect(identity).toMatchObject({ provider: "APPLE", providerSubject: f.identities.APPLE.sub, status: "linked" });
+			expect(await f.federation.listExternalIdentities(relayOwner.id)).toHaveLength(0);
+			expect((await f.subjects.list()).length).toBe(initialSubjectCount);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+			expect(await f.h1.applications.findById(f.applicationId)).toEqual(applicationBefore);
+			expect(email.register).not.toHaveBeenCalled();
+
+			const connectedPage = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(connectedPage.body).toContain("Apple is connected to this HAPI ID.");
+			expect(connectedPage.body).toContain("Disconnect Apple");
+			const confirm = vi.fn(() => false);
+			const fetch = vi.fn();
+			const dom = new JSDOM(connectedPage.body, { runScripts: "dangerously", beforeParse(window) {
+				window.confirm = confirm;
+				Object.defineProperty(window, "fetch", { value: fetch });
+			} });
+			dom.window.document.querySelector<HTMLFormElement>("#disconnect-apple")!
+				.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+			expect(confirm).toHaveBeenCalledOnce();
+			expect(fetch).not.toHaveBeenCalled();
+			dom.window.close();
+
+			const disconnected = await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${identity.id}`,
+				headers: { cookie, "x-hapi-csrf": session.csrfToken } });
+			expect(disconnected.statusCode, disconnected.body).toBe(200);
+			expect(disconnected.json().methods.map((method: { type: string }) => method.type)).toContain("HAPI_EMAIL");
+			expect(disconnected.json().methods.map((method: { type: string }) => method.type)).not.toContain("APPLE");
+			expect((await f.federation.listExternalIdentities(email.subject.id)).filter(item => item.status === "linked"))
+				.toHaveLength(0);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+			expect((await f.subjects.list()).length).toBe(initialSubjectCount);
+			expect((await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } })).body)
+				.toContain("Email OTP");
+
+			const recovery = await beginInteraction(f, "apple-unlink-email-recovery");
+			const started = await f.app.inject({ method: "POST", url: "/login/email",
+				...form({ csrf: recovery.csrf, email: email.email }, recovery.cookie) });
+			expect(started.statusCode, started.body).toBe(303);
+			const completed = await f.app.inject({ method: "POST", url: "/login/email/code",
+				...form({ csrf: recovery.csrf, code: email.delivery.messages.at(-1)!.code }, recovery.cookie) });
+			expect(completed.statusCode, completed.body).toBe(303);
+			const token = await exchangeCode(f, completed.headers.location as string, "apple-unlink-email-recovery");
+			expect(token.statusCode, token.body).toBe(200);
+			expect(decodeJwt(token.json().id_token).sub).toBe(email.subject.oidcSubject);
+		} finally { await f.app.close(); }
+	});
+
+	it("requires fresh Email OTP step-up for Apple linking and restricts the certification identity", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = CLIENT_ID;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = email.email;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS = email.subject.oidcSubject;
+			configuration.reload();
+			const stale = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID,
+				authenticatedAt: new Date(Date.now() - 601_000).toISOString() });
+			const staleCookie = `${HAPI_SESSION_COOKIE}=${stale.sessionToken}; ${HAPI_CSRF_COOKIE}=${stale.csrfToken}`;
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/apple",
+				...form({ csrf: stale.csrfToken }, staleCookie) })).statusCode).toBe(428);
+			const reauth = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate",
+				...form({ csrf: stale.csrfToken, email: email.email }, staleCookie) });
+			expect(reauth.statusCode).toBe(200);
+			const document = new JSDOM(reauth.body).window.document;
+			const verified = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate/code",
+				...form({ csrf: stale.csrfToken,
+					challenge: document.querySelector<HTMLInputElement>('input[name="challenge"]')!.value,
+					proof: document.querySelector<HTMLInputElement>('input[name="proof"]')!.value,
+					code: email.delivery.messages.at(-1)!.code }, staleCookie) });
+			expect(verified.statusCode, verified.body).toBe(303);
+			const freshCookie = `${HAPI_SESSION_COOKIE}=${cookieFrom(verified, HAPI_SESSION_COOKIE)}; ${HAPI_CSRF_COOKIE}=${cookieFrom(verified, HAPI_CSRF_COOKIE)}`;
+			const freshCsrf = cookieFrom(verified, HAPI_CSRF_COOKIE)!;
+			const start = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/apple",
+				...form({ csrf: freshCsrf }, freshCookie) });
+			expect(start.statusCode, start.body).toBe(303);
+
+			const other = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(),
+				primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "another@example.test",
+				email: "another@example.test", emailVerified: true, status: "ACTIVE" });
+			const otherSession = await f.sessions.establishSession({ identitySubjectId: other.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID });
+			const otherCookie = `${HAPI_SESSION_COOKIE}=${otherSession.sessionToken}; ${HAPI_CSRF_COOKIE}=${otherSession.csrfToken}`;
+			const otherPage = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie: otherCookie } });
+			expect(otherPage.body).not.toContain('action="/account/sign-in-methods/apple"');
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/apple",
+				...form({ csrf: otherSession.csrfToken }, otherCookie) })).statusCode).toBe(403);
+			expect(await f.federation.listExternalIdentities(other.id)).toHaveLength(0);
+			expect(await f.subjects.list()).toHaveLength(2);
 		} finally { await f.app.close(); }
 	});
 
@@ -804,6 +946,31 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 		expect(await f.federation.listExternalIdentities(email.subject.id)).toHaveLength(0);
 	});
 
+	it("allows restricted Apple email-OTP linking only to the exact allowlisted permanent HAPI sub", async () => {
+		for (const allowedSub of ["different-permanent-sub", "the-existing-sub"]) {
+			const f = await federatedFixture();
+			try {
+				const email = await enableEmail(f);
+				process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = CLIENT_ID;
+				process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = email.email;
+				process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS =
+					allowedSub === "the-existing-sub" ? email.subject.oidcSubject : allowedSub;
+				configuration.reload();
+				const interaction = await beginInteraction(f, `verifier-apple-restricted-${allowedSub}`);
+				await chooseAppleEmail(f, interaction);
+				expect((await startLinkEmail(f, interaction, email.email)).statusCode).toBe(303);
+				const result = await submitLinkCode(f, interaction, email.delivery.messages[0].code);
+				expect(result.statusCode).toBe(allowedSub === "the-existing-sub" ? 303 : 409);
+				const identities = await f.federation.listExternalIdentities(email.subject.id);
+				expect(identities.filter(identity => identity.status === "linked")).toHaveLength(
+					allowedSub === "the-existing-sub" ? 1 : 0);
+				expect((await f.subjects.list()).length).toBe(1);
+				expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+				expect(email.register).not.toHaveBeenCalled();
+			} finally { await f.app.close(); }
+		}
+	});
+
 	it("rejects a conflicting binding and never reports success on a database failure", async () => {
 		for (const scenario of ["conflict", "failure"] as const) {
 			const f = await federatedFixture();
@@ -1005,6 +1172,52 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 		expect(forged.statusCode).not.toBe(303);
 		expect(forged.headers.location).toBeUndefined();
 		expect((await f.subjects.list()).length).toBe(before);
+	});
+
+	it("on an Apple link-only client links only the allowlisted existing account and never registers", async () => {
+		const f = await federatedFixture();
+		const email = await enableEmail(f);
+		process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = ` other-client , ${CLIENT_ID}`;
+		process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = ` ${email.email.toUpperCase()} `;
+		process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS = email.subject.oidcSubject;
+		configuration.reload();
+		const before = (await f.subjects.list()).length;
+		const interaction = await beginInteraction(f, "verifier-apple-link-only");
+		const { state, code } = await launchProvider(f, interaction, "APPLE");
+		const callback = await appleCallback(f, { state, code });
+		expect(callback.statusCode, callback.body).toBe(200);
+		expect(callback.body).not.toContain("Create a new account");
+		const forged = await f.app.inject({ method: "POST", url: "/login/federated/complete",
+			...form({ csrf: interaction.csrf, choice: "create" }, interaction.cookie) });
+		expect(forged.statusCode).toBe(403);
+		expect(forged.headers.location).toBeUndefined();
+		expect((await f.subjects.list()).length).toBe(before);
+		const selected = await f.app.inject({ method: "POST", url: "/login/federated/complete",
+			...form({ csrf: interaction.csrf, choice: "email" }, interaction.cookie) });
+		expect(selected.statusCode).toBe(303);
+		expect((await startLinkEmail(f, interaction, email.email)).statusCode).toBe(303);
+		const completed = await submitLinkCode(f, interaction, email.delivery.messages[0].code);
+		expect(completed.statusCode, completed.body).toBe(303);
+		expect(await f.federation.listExternalIdentities(email.subject.id)).toMatchObject([{
+			provider: "APPLE", providerSubject: f.identities.APPLE.sub, status: "linked" }]);
+		expect((await f.subjects.list()).length).toBe(before);
+	});
+
+	it("refuses to link Apple to a non-allowlisted account on a link-only client, including with an empty allowlist", async () => {
+		for (const allowed of ["someone-else@example.test", ""]) {
+			const f = await federatedFixture();
+			const email = await enableEmail(f);
+			process.env.HAPI_APPLE_LINK_ONLY_CLIENT_IDS = CLIENT_ID;
+			process.env.HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS = allowed;
+			configuration.reload();
+			const interaction = await beginInteraction(f, "verifier-apple-not-allowed");
+			await chooseAppleEmail(f, interaction);
+			await startLinkEmail(f, interaction, email.email);
+			const result = await submitLinkCode(f, interaction, email.delivery.messages[0].code);
+			expect(result.statusCode).toBe(409);
+			expect(result.headers.location).toBeUndefined();
+			expect(await f.federation.listExternalIdentities(email.subject.id)).toHaveLength(0);
+		}
 	});
 
 	it("offers explicit account choice for an unknown provider identity and registers a NEW subject on consent", async () => {
