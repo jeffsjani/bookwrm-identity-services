@@ -1,7 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import { z } from "zod";
 
 import { featureFlags } from "../config/FeatureFlagService.js";
+import type { InteractiveEmailAuthentication } from "../authentication/InteractiveEmailAuthentication.js";
+import { EmailAuthenticationError } from "../authentication/email/EmailAuthenticationTypes.js";
+import { VerificationError } from "../email/VerificationChallenge.js";
 import {
 		identityFederationService,
 		type IdentityFederationService
@@ -24,7 +28,8 @@ import type { HapiSession } from "../models/HapiSession.js";
 import type { ExternalIdentityProvider, IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
 import { OIDCRateLimiter } from "../oidc/infrastructure/OIDCRateLimiter.js";
 import { RefreshTokenRotationService } from "../oidc/refresh/RefreshTokenRotationService.js";
-import { csrfField, escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
+import { alert, csrfField, escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
+import { constantTimeStringEqual } from "../security/ServiceAuthentication.js";
 
 // V2-C design §2.6: sensitive account-linking changes require authentication within this window.
 export const RECENT_AUTHENTICATION_MAX_AGE_MS = 600_000;
@@ -43,6 +48,7 @@ export type AccountAuthenticationMethodsDependencies = {
 		authorization?: Partial<Record<ExternalIdentityProvider, FederatedAuthorizationService>>;
 		googleAuthorization?: () => FederatedAuthorizationService | null;
 		googleVerifier?: () => FederatedIdentityTokenVerifier | null;
+		interactiveEmail?: () => InteractiveEmailAuthentication | undefined;
 		rateLimiter?: OIDCRateLimiter;
 		refreshRotation?: RefreshTokenRotationService;
 		applicationAccountLinkCeremony?: ApplicationAccountLinkCeremony;
@@ -238,21 +244,147 @@ export async function registerAccountAuthenticationMethodRoutes(
 				const context = await authenticate(request, reply, { mutation: true, stepUp: false, csrf: readCsrfCookie(request) });
 				if (!context) return reply;
 				const csrf = readCsrfCookie(request);
-				const { methods, recentAuthentication } = await listResponse(context.session);
+				const { methods, canUnlink, recentAuthentication } = await listResponse(context.session);
 				const available = featureFlags.isGoogleFederationEnabled()
 						&& Boolean(authorizationFor("GOOGLE") && verifierFor("GOOGLE"));
-				const connected = methods.some(method => method.type === "GOOGLE");
+				const google = methods.find(method => method.type === "GOOGLE");
 				const body = `<p>Your sign-in methods:</p><ul>${methods.map(method =>
 						`<li>${escapeHtml(method.type === "HAPI_EMAIL" ? "Email OTP" : method.type)}</li>`).join("")}</ul>` +
-						(!recentAuthentication.satisfied ? "<p>Sign in again before changing your sign-in methods.</p>" :
-						connected ? "<p>Google is connected to this HAPI ID.</p>" :
+						(!recentAuthentication.satisfied ? '<p>Sign in again before changing your sign-in methods.</p><p><a href="/account/sign-in-methods/reauthenticate">Reauthenticate</a></p>' :
+						google ? "<p>Google is connected to this HAPI ID.</p>" :
 						available ? `<form method="post" action="/account/sign-in-methods/google">${csrfField(csrf)}<button type="submit">Connect Google</button></form>` :
-						"<p>Google connection is unavailable.</p>");
-				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body });
+						"<p>Google connection is unavailable.</p>") +
+						(google && canUnlink[google.id] && google.externalIdentityId
+								? `<form id="disconnect-google" data-id="${escapeHtml(google.externalIdentityId)}">${csrfField(csrf)}<button type="submit" class="secondary">Disconnect Google</button></form><p id="disconnect-status" role="status" aria-live="polite"></p>`
+								: google ? "<p>Google cannot be disconnected because it is your last sign-in method.</p>" : "");
+				const script = google && canUnlink[google.id] && google.externalIdentityId ? `
+(() => {
+		const form = document.getElementById("disconnect-google");
+		const status = document.getElementById("disconnect-status");
+		form.addEventListener("submit", async (event) => {
+				event.preventDefault();
+				if (!window.confirm("Disconnect Google? You will no longer be able to sign in with Google.")) return;
+				const button = form.querySelector("button");
+				button.disabled = true;
+				try {
+						const response = await fetch("/account/authentication-methods/" + encodeURIComponent(form.dataset.id), {
+								method: "DELETE", headers: { "x-hapi-csrf": form.querySelector('input[name="csrf"]').value }
+						});
+						if (response.status === 428) { window.location.assign("/account/sign-in-methods/reauthenticate"); return; }
+						if (!response.ok) {
+								status.textContent = response.status === 409 ? "Google cannot be disconnected because it is your last sign-in method." : "Google could not be disconnected. Please try again.";
+								button.disabled = false;
+								return;
+						}
+						window.location.assign("/account/sign-in-methods");
+				} catch {
+						status.textContent = "Google could not be disconnected. Please try again.";
+						button.disabled = false;
+				}
+		});
+})();` : undefined;
+				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body,
+						script, connectSelf: Boolean(script) });
 				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
 						.header("X-Frame-Options", "DENY").header("Content-Security-Policy",
 								`${page.contentSecurityPolicy}; form-action 'self' https://accounts.google.com`)
 						.type("text/html; charset=utf-8").send(page.html);
+		});
+
+		const reauthenticationPage = (reply: FastifyReply, csrf: string, options: {
+				challengeId?: string; proof?: string; error?: string; status?: number
+		} = {}) => {
+				const body = options.challengeId && options.proof
+						? `<p>Enter the code sent to your email address.</p><form method="post" action="/account/sign-in-methods/reauthenticate/code">${csrfField(csrf)}<input type="hidden" name="challenge" value="${escapeHtml(options.challengeId)}"><input type="hidden" name="proof" value="${escapeHtml(options.proof)}"><label for="code">Verification code</label><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required><button type="submit">Verify</button></form><p><a href="/account/sign-in-methods/reauthenticate">Start again</a></p>`
+						: `<p>Verify the email address you use to sign in to this HAPI ID.</p><form method="post" action="/account/sign-in-methods/reauthenticate">${csrfField(csrf)}<label for="email">Email address</label><input id="email" name="email" type="email" maxlength="320" autocomplete="email" required><button type="submit">Send code</button></form>`;
+				const page = renderHapiPage({ title: "Reauthenticate", heading: "Reauthenticate", body:
+						`${alert(options.error)}${body}<p><a href="/account/sign-in-methods">Back to sign-in methods</a></p>`, formActionSelf: true });
+				return reply.code(options.status ?? 200).header("Cache-Control", "no-store")
+						.header("Referrer-Policy", "no-referrer").header("X-Frame-Options", "DENY")
+						.header("Content-Security-Policy", page.contentSecurityPolicy)
+						.type("text/html; charset=utf-8").send(page.html);
+		};
+		const challengeProof = (sessionToken: string, challengeId: string) =>
+				createHmac("sha256", sessionToken).update(challengeId).digest("base64url");
+		const reauthenticationContext = async (request: FastifyRequest, reply: FastifyReply, csrf: string) => {
+				if (!featureFlags.isPersistentSessionsEnabled()) {
+						reply.code(404).send({ error: "not_found" });
+						return null;
+				}
+				const context = await authenticate(request, reply, { mutation: true, stepUp: false, csrf });
+				if (!context) return null;
+				const interactive = dependencies.interactiveEmail?.();
+				const clientId = context.session.clientId;
+				if (!interactive || !clientId) {
+						reply.code(503).send({ error: "reauthentication_unavailable" });
+						return null;
+				}
+				try {
+						const authority = await interactive.authority(clientId);
+						return { ...context, interactive, authority, clientId, sessionToken: readSessionCookie(request)! };
+				} catch (error) {
+						if (!(error instanceof VerificationError)) throw error;
+						reply.code(403).send({ error: "reauthentication_unavailable" });
+						return null;
+				}
+		};
+		app.get("/account/sign-in-methods/reauthenticate", async (request, reply) => {
+				const csrf = readCsrfCookie(request);
+				const context = await reauthenticationContext(request, reply, csrf);
+				if (!context) return reply;
+				return reauthenticationPage(reply, csrf);
+		});
+		app.post("/account/sign-in-methods/reauthenticate", { bodyLimit: 4096 }, async (request, reply) => {
+				const body = (request.body ?? {}) as Record<string, unknown>;
+				const csrf = typeof body.csrf === "string" ? body.csrf : "";
+				const context = await reauthenticationContext(request, reply, csrf);
+				if (!context) return reply;
+				const email = z.string().email().max(320).safeParse(body.email);
+				if (!email.success) return reauthenticationPage(reply, csrf, { status: 400, error: "Enter a valid email address." });
+				try {
+						const started = await context.interactive.start(context.authority, email.data, { authenticationOnly: true });
+						if (started.mode !== "AUTHENTICATION") throw new EmailAuthenticationError();
+						return reauthenticationPage(reply, csrf, { challengeId: started.challengeId,
+								proof: challengeProof(context.sessionToken, started.challengeId) });
+				} catch (error) {
+						if (!(error instanceof VerificationError) && !(error instanceof EmailAuthenticationError)) throw error;
+						return reauthenticationPage(reply, csrf, { status: error.statusCode === 429 ? 429 : 400,
+								error: "Unable to send a code. Check your email address and try again." });
+				}
+		});
+		app.post("/account/sign-in-methods/reauthenticate/code", { bodyLimit: 4096 }, async (request, reply) => {
+				const body = (request.body ?? {}) as Record<string, unknown>;
+				const csrf = typeof body.csrf === "string" ? body.csrf : "";
+				const context = await reauthenticationContext(request, reply, csrf);
+				if (!context) return reply;
+				const challengeId = typeof body.challenge === "string" ? body.challenge : "";
+				const proof = typeof body.proof === "string" ? body.proof : "";
+				if (!challengeId || !constantTimeStringEqual(proof, challengeProof(context.sessionToken, challengeId))) {
+						return reply.code(400).send({ error: "invalid_challenge" });
+				}
+				const code = typeof body.code === "string" && body.code.length <= 128 ? body.code.trim() : "";
+				try {
+						const result = await context.interactive.verify(context.authority, challengeId, code, "AUTHENTICATION");
+						if (result.mode !== "AUTHENTICATION") throw new EmailAuthenticationError();
+						const principal = await context.interactive.consumeResult(context.authority, result.authenticationResult);
+						if (principal.id !== context.session.identitySubjectId) throw new EmailAuthenticationError();
+						const session = await deps().sessions.resolveSession(context.sessionToken, { touch: false });
+						if (session.id !== context.session.id) throw new EmailAuthenticationError();
+						const established = await deps().sessions.establishSession({
+								identitySubjectId: principal.id, authenticationMethod: "HAPI_EMAIL",
+								clientId: context.clientId, authenticatedAt: principal.authenticatedAt,
+								supersedesSessionToken: context.sessionToken
+						});
+						return reply.header("Set-Cookie", [established.setCookie, established.csrfCookie])
+								.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+								.redirect("/account/sign-in-methods", 303);
+				} catch (error) {
+						if (!(error instanceof VerificationError) && !(error instanceof EmailAuthenticationError)
+								&& !(error instanceof HapiSessionError)) throw error;
+						return reauthenticationPage(reply, csrf, { challengeId, proof,
+								status: !(error instanceof HapiSessionError) && error.statusCode === 429 ? 429 : 400,
+								error: "Verification failed. Use the email address for this HAPI ID and try again." });
+				}
 		});
 
 		app.post("/account/sign-in-methods/google", { bodyLimit: 4096 }, async (request, reply) => {
