@@ -442,6 +442,8 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
 			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
 			expect(page.body).toContain("Connect Apple");
+			expect(page.headers["content-security-policy"]).toContain(
+				"form-action 'self' https://accounts.google.com https://appleid.apple.com");
 			const start = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/apple",
 				...form({ csrf: session.csrfToken }, cookie) });
 			expect(start.statusCode, start.body).toBe(303);

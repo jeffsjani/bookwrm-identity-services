@@ -323,7 +323,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 						script, connectSelf: Boolean(script) });
 				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
 						.header("X-Frame-Options", "DENY").header("Content-Security-Policy",
-								`${page.contentSecurityPolicy}; form-action 'self' https://accounts.google.com`)
+								`${page.contentSecurityPolicy}; form-action 'self' https://accounts.google.com https://appleid.apple.com`)
 						.type("text/html; charset=utf-8").send(page.html);
 		});
 
