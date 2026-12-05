@@ -22,7 +22,7 @@ import { registerStagingConsoleCallbackAtBoot } from "./identity/StagingConsoleC
 import { oidcService } from "./oidc/oidcServiceInstance.js";
 import { metricsContentType, renderMetrics } from "./oidc/infrastructure/OIDCMetrics.js";
 import { closeRedisClient } from "./oidc/infrastructure/RedisInfrastructure.js";
-import { configureEmailVerification } from "./adapters/email/EmailVerificationComposition.js";
+import { configureEmailVerification, type ConfiguredEmailOIDCHandoff } from "./adapters/email/EmailVerificationComposition.js";
 import { configureRegistration } from "./registration/RegistrationComposition.js";
 import { configureFaceEnrollment } from "./authenticators/FaceEnrollmentComposition.js";
 import { configureFaceSetupCeremony } from "./authenticators/FaceSetupComposition.js";
@@ -109,10 +109,12 @@ await registerPrivateIDEnrollmentRoutes(app);
 await registerIdentityAccountLinkRoutes(app, { enabled: !isStagingIssuer && !isHapiProductionIssuer });
 // HAPI ID V2-D: authenticated account-linking API (default-off HAPI_ACCOUNT_LINKING_API_ENABLED).
 let googleLinkVerifier: GoogleIdentityTokenVerifier | undefined;
+let emailAuthentication: ConfiguredEmailOIDCHandoff | undefined;
 const googleLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessionsProvider: () => oidcService.getSessionService(),
 		transactionsProvider: () => oidcService.getFederationTransactions(),
 		googleAuthorization: () => oidcService.googleAuthorizationForLinking(),
+		interactiveEmail: () => emailAuthentication?.interactive,
 		googleVerifier: () => {
 				if (!featureFlags.isGoogleFederationEnabled()) return null;
 				const config = configuration.getGoogleFederationConfiguration();
@@ -122,7 +124,7 @@ const googleLinkCallback = await registerAccountAuthenticationMethodRoutes(app, 
 });
 oidcService.configureGoogleLinkCallback(googleLinkCallback);
 await registerAuthenticatorStatusRoutes(app);
-const emailAuthentication = await configureEmailVerification(app);
+emailAuthentication = await configureEmailVerification(app);
 const registration = await configureRegistration(app);
 emailAuthentication?.configureRegistration(registration);
 if (emailAuthentication) oidcService.configureEmailAuthentication(emailAuthentication);

@@ -162,7 +162,11 @@ linking is enabled; older sessions lack the session-bound CSRF cookie and requir
 The Google callback consumes a single-use state, exchanges the code on the server, verifies the
 token and transaction nonce, and links only to the same recently authenticated session. It does
 not create a subject, application link, role, or entitlement. Email is never used to match accounts.
-Unlinking remains available through the authenticated account-methods API.
+The page also offers Disconnect Google with confirmation, using the authenticated unlink API and
+its CSRF, recent-authentication, and last-method checks. If authentication is too old, Reauthenticate
+starts an authentication-only email OTP for the same HAPI subject and rotates the session; continuing
+an existing session does not refresh its authentication time. Successful disconnection leaves the
+verified Email OTP method and the existing subject and audit records intact.
 
 For a separately authorized restricted live test, the minimum flags are
 `HAPI_UNIVERSAL_LOGIN_ENABLED`, `HAPI_EMAIL_AUTHENTICATION_ENABLED`,

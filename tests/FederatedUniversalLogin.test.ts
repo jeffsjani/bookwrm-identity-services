@@ -4,6 +4,7 @@ import { Writable } from "node:stream";
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
 import formbody from "@fastify/formbody";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { JSDOM } from "jsdom";
 
 import { configuration } from "../src/config/ConfigurationService.js";
 import { resolveConfiguredIssuer } from "../src/config/IssuerPolicy.js";
@@ -49,6 +50,7 @@ import { getRedisClient, oidcRedisKey } from "../src/oidc/infrastructure/RedisIn
 import pg from "pg";
 import { PostgresExternalIdentityRepository } from "../src/identity/PostgresExternalIdentityRepository.js";
 import { registerAccountAuthenticationMethodRoutes } from "../src/routes/accountAuthenticationMethods.js";
+import type { InteractiveEmailAuthentication } from "../src/authentication/InteractiveEmailAuthentication.js";
 
 // HAPI ID V2-D Phases 4/6: HAPI-hosted Apple/Google Universal Login certification. Every provider
 // artifact (keys, codes, tokens, endpoints) is synthetic; no live provider is ever contacted.
@@ -203,8 +205,10 @@ async function federatedFixture(options: {
 		stream: new Writable({ write(chunk, _encoding, done) { logs.push(String(chunk)); done(); } }),
 		serializers: { req: serializeRequestForLog } } });
 	await app.register(formbody);
+	let interactiveEmail: InteractiveEmailAuthentication | undefined;
 	const linkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessions, federation, transactions, authorization: { GOOGLE: google },
+		interactiveEmail: () => interactiveEmail,
 		verifiers: { GOOGLE: new GoogleIdentityTokenVerifier({ expectedAudiences: [GOOGLE_CLIENT], jwks: googleJwks }) }
 	});
 	oidc.configureGoogleLinkCallback(linkCallback);
@@ -217,7 +221,8 @@ async function federatedFixture(options: {
 	vi.spyOn(identityRegistry, "findById").mockImplementation(id => subjects.findById(id));
 
 	return { app, oidc, h1, subjects, registry, federation, externalRepository, transactions, sessions, sessionRepository,
-		identities, codes, tenantId, applicationId, logs };
+		identities, codes, tenantId, applicationId, logs,
+		setInteractiveEmail: (interactive: InteractiveEmailAuthentication) => { interactiveEmail = interactive; } };
 }
 
 type Fixture = Awaited<ReturnType<typeof federatedFixture>>;
@@ -252,6 +257,7 @@ async function enableEmail(f: Fixture) {
 	};
 	const authentication = new EmailAuthenticationService(verification, challenges, repository);
 	const registration = new RegistrationService(new InMemoryRegistrationRepository(challenges, f.subjects));
+	const register = vi.spyOn(registration, "complete");
 	const interactive = interactiveEmailAuthentication(authentication, f.h1, {
 		verification, challenges, registration, subjects: f.registry
 	});
@@ -259,7 +265,8 @@ async function enableEmail(f: Fixture) {
 		interactive,
 		consume: async () => { throw new Error("unexpected legacy email flow"); }
 	});
-	return { email, subject, delivery, interactive };
+	f.setInteractiveEmail(interactive);
+	return { email, subject, delivery, interactive, register };
 }
 
 async function chooseAppleEmail(f: Fixture, interaction: Awaited<ReturnType<typeof beginInteraction>>) {
@@ -340,6 +347,154 @@ afterEach(() => {
 });
 
 describe("V2-D federated Universal Login (synthetic providers)", () => {
+	it("confirms Google disconnection and preserves the existing subject, recovery method and audit", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const linked = await f.federation.linkExternalIdentity({ identitySubjectId: email.subject.id,
+				provider: "GOOGLE", providerIssuer: GOOGLE_ISSUER, providerSubject: "google-disconnect-test",
+				correlationId: randomUUID() });
+			expect(linked.status).toBe("linked");
+			const [identity] = await f.federation.listExternalIdentities(email.subject.id);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(page.body).toContain("Disconnect Google");
+			expect(page.headers["content-security-policy"]).toContain("connect-src 'self'");
+			const fetch = vi.fn(async () => ({ ok: false, status: 409 }));
+			const confirm = vi.fn(() => false);
+			const dom = new JSDOM(page.body, { runScripts: "dangerously", beforeParse(window) {
+				window.confirm = confirm;
+				Object.defineProperty(window, "fetch", { value: fetch });
+			} });
+			const disconnect = dom.window.document.querySelector<HTMLFormElement>("#disconnect-google")!;
+			disconnect.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+			expect(confirm).toHaveBeenCalledOnce();
+			expect(fetch).not.toHaveBeenCalled();
+			confirm.mockReturnValue(true);
+			disconnect.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+			await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+			expect(fetch).toHaveBeenCalledWith(`/account/authentication-methods/${identity.id}`, {
+				method: "DELETE", headers: { "x-hapi-csrf": session.csrfToken }
+			});
+			await vi.waitFor(() => expect(dom.window.document.querySelector("#disconnect-status")?.textContent)
+				.toContain("last sign-in method"));
+			dom.window.close();
+
+			expect((await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${identity.id}` })).statusCode).toBe(401);
+			expect((await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${identity.id}`,
+				headers: { cookie, "x-hapi-csrf": "invalid" } })).statusCode).toBe(403);
+			const other = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(),
+				primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "other@example.test", email: "other@example.test",
+				emailVerified: true, status: "ACTIVE" });
+			const foreign = await f.sessions.establishSession({ identitySubjectId: other.id, authenticationMethod: "HAPI_EMAIL" });
+			expect((await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${identity.id}`,
+				headers: { cookie: `${HAPI_SESSION_COOKIE}=${foreign.sessionToken}`, "x-hapi-csrf": foreign.csrfToken } })).statusCode).toBe(404);
+			const unlinked = await f.app.inject({ method: "DELETE", url: `/account/authentication-methods/${identity.id}`,
+				headers: { cookie, "x-hapi-csrf": session.csrfToken } });
+			expect(unlinked.statusCode, unlinked.body).toBe(200);
+			expect(unlinked.json().methods.map((method: { type: string }) => method.type)).toEqual(["HAPI_EMAIL"]);
+			const refreshed = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(refreshed.body).toContain("Email OTP");
+			expect(refreshed.body).not.toContain("Disconnect Google");
+			expect(await f.subjects.list()).toHaveLength(2);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+			expect((await f.federation.listLinkAudit(email.subject.id)).map(entry => [entry.action, entry.outcome]))
+				.toContainEqual(["UNLINK", "SUCCEEDED"]);
+			expect(email.register).not.toHaveBeenCalled();
+		} finally { await f.app.close(); }
+	});
+
+	it("requires a fresh, session-bound email OTP rather than session continuation for disconnection", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			await f.federation.linkExternalIdentity({ identitySubjectId: email.subject.id, provider: "GOOGLE",
+				providerIssuer: GOOGLE_ISSUER, providerSubject: "google-step-up-test", correlationId: randomUUID() });
+			const [identity] = await f.federation.listExternalIdentities(email.subject.id);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID,
+				authenticatedAt: new Date(Date.now() - 601_000).toISOString() });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			const unlink = (cookieHeader: string, csrf: string) => f.app.inject({ method: "DELETE",
+				url: `/account/authentication-methods/${identity.id}`, headers: { cookie: cookieHeader, "x-hapi-csrf": csrf } });
+			expect((await unlink(cookie, session.csrfToken)).statusCode).toBe(428);
+			const page = await f.app.inject({ method: "GET", url: "/account/sign-in-methods", headers: { cookie } });
+			expect(page.body).toContain('href="/account/sign-in-methods/reauthenticate">Reauthenticate');
+			const interaction = await beginInteraction(f, "continue-not-step-up", `; ${cookie}`);
+			expect(interaction.chooser.body).toContain("Continue as");
+			expect((await f.app.inject({ method: "POST", url: "/login/continue",
+				...form({ csrf: interaction.csrf }, interaction.cookie) })).statusCode).toBe(303);
+			expect((await unlink(cookie, session.csrfToken)).statusCode).toBe(428);
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate",
+				...form({ csrf: "invalid", email: email.email }, cookie) })).statusCode).toBe(403);
+			const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate",
+				...form({ csrf: session.csrfToken, email: email.email }, cookie) });
+			expect(started.statusCode, started.body).toBe(200);
+			const document = new JSDOM(started.body).window.document;
+			const challenge = document.querySelector<HTMLInputElement>('input[name="challenge"]')!.value;
+			const proof = document.querySelector<HTMLInputElement>('input[name="proof"]')!.value;
+			const codePayload = { csrf: session.csrfToken, challenge, proof, code: email.delivery.messages.at(-1)!.code };
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate/code",
+				...form({ ...codePayload, proof: "forged" }, cookie) })).statusCode).toBe(400);
+			const otherSession = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID });
+			const otherCookie = `${HAPI_SESSION_COOKIE}=${otherSession.sessionToken}; ${HAPI_CSRF_COOKIE}=${otherSession.csrfToken}`;
+			expect((await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate/code",
+				...form({ ...codePayload, csrf: otherSession.csrfToken }, otherCookie) })).statusCode).toBe(400);
+			const verified = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate/code",
+				...form(codePayload, cookie) });
+			expect(verified.statusCode, verified.body).toBe(303);
+			expect(verified.headers.location).toBe("/account/sign-in-methods");
+			const freshCookie = `${HAPI_SESSION_COOKIE}=${cookieFrom(verified, HAPI_SESSION_COOKIE)}; ${HAPI_CSRF_COOKIE}=${cookieFrom(verified, HAPI_CSRF_COOKIE)}`;
+			expect((await unlink(cookie, session.csrfToken)).statusCode).toBe(401);
+			expect((await unlink(freshCookie, cookieFrom(verified, HAPI_CSRF_COOKIE)!)).statusCode).toBe(200);
+			expect(await f.subjects.list()).toHaveLength(1);
+			expect((await f.subjects.findById(email.subject.id))?.oidcSubject).toBe(email.subject.oidcSubject);
+			expect(email.register).not.toHaveBeenCalled();
+		} finally { await f.app.close(); }
+	});
+
+	it("does not reauthenticate as a different subject or register an unknown email", async () => {
+		const f = await federatedFixture({ flags: {
+			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
+		} });
+		try {
+			const email = await enableEmail(f);
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", clientId: CLIENT_ID,
+				authenticatedAt: new Date(Date.now() - 601_000).toISOString() });
+			const cookie = `${HAPI_SESSION_COOKIE}=${session.sessionToken}; ${HAPI_CSRF_COOKIE}=${session.csrfToken}`;
+			expect((await f.app.inject({ method: "GET", url: "/account/sign-in-methods/reauthenticate" })).statusCode).toBe(401);
+			const unknown = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate",
+				...form({ csrf: session.csrfToken, email: "new@example.test" }, cookie) });
+			expect(unknown.statusCode).toBe(400);
+			expect(email.register).not.toHaveBeenCalled();
+			const started = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate",
+				...form({ csrf: session.csrfToken, email: email.email }, cookie) });
+			const document = new JSDOM(started.body).window.document;
+			const consume = email.interactive.consumeResult.bind(email.interactive);
+			vi.spyOn(email.interactive, "consumeResult").mockImplementationOnce(async (...args) =>
+				({ ...await consume(...args), id: randomUUID() }));
+			const verified = await f.app.inject({ method: "POST", url: "/account/sign-in-methods/reauthenticate/code",
+				...form({ csrf: session.csrfToken,
+					challenge: document.querySelector<HTMLInputElement>('input[name="challenge"]')!.value,
+					proof: document.querySelector<HTMLInputElement>('input[name="proof"]')!.value,
+					code: email.delivery.messages.at(-1)!.code }, cookie) });
+			expect(verified.statusCode).toBe(400);
+			expect(verified.headers["set-cookie"]).toBeUndefined();
+			const listed = await f.app.inject({ method: "GET", url: "/account/authentication-methods", headers: { cookie } });
+			expect(listed.json().recentAuthentication.satisfied).toBe(false);
+			expect(await f.subjects.list()).toHaveLength(1);
+			expect(email.register).not.toHaveBeenCalled();
+		} finally { await f.app.close(); }
+	});
+
 	it("links Google after email OTP and signs back in with the unchanged HAPI subject", async () => {
 		const f = await federatedFixture({ flags: {
 			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
