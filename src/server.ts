@@ -5,6 +5,8 @@ import formbody from "@fastify/formbody";
 import { configuration } from "./config/ConfigurationService.js";
 import { featureFlags } from "./config/FeatureFlagService.js";
 import { GoogleIdentityTokenVerifier } from "./identity/federation/GoogleIdentityTokenVerifier.js";
+import { AppleIdentityTokenVerifier } from "./identity/federation/AppleIdentityTokenVerifier.js";
+import { identityRegistry } from "./identity/IdentityRegistry.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerDiagnosticsRoutes } from "./routes/diagnostics.js";
 import { registerPrivateIdRoutes } from "./routes/privateid.js";
@@ -109,20 +111,34 @@ await registerPrivateIDEnrollmentRoutes(app);
 await registerIdentityAccountLinkRoutes(app, { enabled: !isStagingIssuer && !isHapiProductionIssuer });
 // HAPI ID V2-D: authenticated account-linking API (default-off HAPI_ACCOUNT_LINKING_API_ENABLED).
 let googleLinkVerifier: GoogleIdentityTokenVerifier | undefined;
+let appleLinkVerifier: AppleIdentityTokenVerifier | undefined;
 let emailAuthentication: ConfiguredEmailOIDCHandoff | undefined;
-const googleLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
+const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessionsProvider: () => oidcService.getSessionService(),
 		transactionsProvider: () => oidcService.getFederationTransactions(),
 		googleAuthorization: () => oidcService.googleAuthorizationForLinking(),
+		appleAuthorization: () => oidcService.appleAuthorizationForLinking(),
+		appleVerifiedAccountIdentity: async (identitySubjectId) => {
+				const subject = await identityRegistry.findById(identitySubjectId);
+				return subject ? {
+						email: subject.email, emailVerified: subject.emailVerified, oidcSubject: subject.oidcSubject
+				} : undefined;
+		},
 		interactiveEmail: () => emailAuthentication?.interactive,
 		googleVerifier: () => {
 				if (!featureFlags.isGoogleFederationEnabled()) return null;
 				const config = configuration.getGoogleFederationConfiguration();
 				if (!config) return null;
 				return googleLinkVerifier ??= new GoogleIdentityTokenVerifier({ expectedAudiences: [config.clientId] });
+		},
+		appleVerifier: () => {
+				if (!featureFlags.isAppleFederationEnabled()) return null;
+				const config = configuration.getAppleFederationConfiguration();
+				if (!config) return null;
+				return appleLinkVerifier ??= new AppleIdentityTokenVerifier({ expectedAudiences: [config.servicesId] });
 		}
 });
-oidcService.configureGoogleLinkCallback(googleLinkCallback);
+oidcService.configureFederatedLinkCallback(federatedLinkCallback);
 await registerAuthenticatorStatusRoutes(app);
 emailAuthentication = await configureEmailVerification(app);
 const registration = await configureRegistration(app);

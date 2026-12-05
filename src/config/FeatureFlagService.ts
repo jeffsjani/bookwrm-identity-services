@@ -64,9 +64,8 @@ export class FeatureFlagService {
 				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(clientId);
 		}
 
-		// Apple restricted certification mode: on listed OIDC clients an unlinked Apple identity may
-		// only be linked (never registered) to an existing HAPI account whose verified email is on
-		// the allowlist. The allowlist is fail-closed: empty means no account may be linked.
+		// Apple restricted certification mode: on listed OIDC clients, link only to an existing
+		// HAPI account whose verified email AND permanent sub are both explicitly allowlisted.
 		isAppleLinkOnlyClient(clientId: string): boolean {
 				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_CLIENT_IDS") ?? "";
 				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(clientId);
@@ -76,6 +75,12 @@ export class FeatureFlagService {
 				if (!email) return false;
 				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_ALLOWED_EMAILS") ?? "";
 				return raw.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).includes(email.trim().toLowerCase());
+		}
+
+		isAppleLinkAllowedSubject(subject: string | undefined): boolean {
+				if (!subject) return false;
+				const raw = configuration.get("HAPI_APPLE_LINK_ONLY_ALLOWED_SUBJECTS") ?? "";
+				return raw.split(",").map((value) => value.trim()).filter(Boolean).includes(subject);
 		}
 }
 

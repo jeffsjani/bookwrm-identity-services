@@ -47,7 +47,11 @@ export type AccountAuthenticationMethodsDependencies = {
 		// client must launch (client id, redirect URI, scope). Verification never depends on these.
 		authorization?: Partial<Record<ExternalIdentityProvider, FederatedAuthorizationService>>;
 		googleAuthorization?: () => FederatedAuthorizationService | null;
+		appleAuthorization?: () => FederatedAuthorizationService | null;
 		googleVerifier?: () => FederatedIdentityTokenVerifier | null;
+		appleVerifier?: () => FederatedIdentityTokenVerifier | null;
+		appleVerifiedAccountIdentity?: (identitySubjectId: string) =>
+				Promise<{ email?: string; emailVerified?: boolean; oidcSubject?: string } | undefined>;
 		interactiveEmail?: () => InteractiveEmailAuthentication | undefined;
 		rateLimiter?: OIDCRateLimiter;
 		refreshRotation?: RefreshTokenRotationService;
@@ -127,9 +131,18 @@ export async function registerAccountAuthenticationMethodRoutes(
 
 		const enabled = () => featureFlags.isAccountLinkingApiEnabled();
 		const verifierFor = (provider: ExternalIdentityProvider) =>
-				(provider === "GOOGLE" ? dependencies.googleVerifier?.() : undefined) ?? deps().verifiers[provider];
+				(provider === "GOOGLE" ? dependencies.googleVerifier?.() : provider === "APPLE"
+						? dependencies.appleVerifier?.() : undefined) ?? deps().verifiers[provider];
 		const authorizationFor = (provider: ExternalIdentityProvider) =>
-				(provider === "GOOGLE" ? dependencies.googleAuthorization?.() : undefined) ?? deps().authorization[provider];
+				(provider === "GOOGLE" ? dependencies.googleAuthorization?.() : provider === "APPLE"
+						? dependencies.appleAuthorization?.() : undefined) ?? deps().authorization[provider];
+		const appleAccountAllowed = async (session: Pick<HapiSession, "identitySubjectId" | "clientId">) => {
+				if (!featureFlags.isAppleLinkOnlyClient(session.clientId ?? "")) return true;
+				const account = await dependencies.appleVerifiedAccountIdentity?.(session.identitySubjectId);
+				return account?.emailVerified === true
+						&& featureFlags.isAppleLinkAllowedEmail(account.email)
+						&& featureFlags.isAppleLinkAllowedSubject(account.oidcSubject);
+		};
 
 		type AuthenticatedContext = { session: HapiSession };
 
@@ -196,8 +209,14 @@ export async function registerAccountAuthenticationMethodRoutes(
 				};
 		};
 
-		const linkVerified = async (session: HapiSession, verified: VerifiedFederatedIdentity, reply: FastifyReply,
+		const linkVerified = async (session: Pick<HapiSession, "identitySubjectId" | "clientId">,
+				verified: VerifiedFederatedIdentity, reply: FastifyReply,
 				rejectDuplicate = false) => {
+				if (verified.provider === "APPLE"
+						&& !await appleAccountAllowed(session)) {
+						reply.code(403).send({ error: "apple_link_not_allowed" });
+						return false;
+				}
 				const result = await deps().federation.linkExternalIdentity({
 						identitySubjectId: session.identitySubjectId,
 						provider: verified.provider,
@@ -247,41 +266,58 @@ export async function registerAccountAuthenticationMethodRoutes(
 				const { methods, canUnlink, recentAuthentication } = await listResponse(context.session);
 				const available = featureFlags.isGoogleFederationEnabled()
 						&& Boolean(authorizationFor("GOOGLE") && verifierFor("GOOGLE"));
+				const appleAvailable = await appleAccountAllowed(context.session) && featureFlags.isAppleFederationEnabled()
+						&& Boolean(authorizationFor("APPLE") && verifierFor("APPLE"));
 				const google = methods.find(method => method.type === "GOOGLE");
+				const apple = methods.find(method => method.type === "APPLE");
+				const methodMarkup = (provider: "APPLE" | "GOOGLE", method: typeof google, isAvailable: boolean) => {
+						const name = provider === "APPLE" ? "Apple" : "Google";
+						const statusId = provider === "GOOGLE" ? "disconnect-status" : "disconnect-apple-status";
+						if (method) {
+								return `<p>${name} is connected to this HAPI ID.</p>` +
+										(method.externalIdentityId && canUnlink[method.id]
+												? `<form id="disconnect-${provider.toLowerCase()}" data-id="${escapeHtml(method.externalIdentityId)}">${csrfField(csrf)}<button type="submit" class="secondary">Disconnect ${name}</button></form><p id="${statusId}" role="status" aria-live="polite"></p>`
+												: `<p>${name} cannot be disconnected because it is your last sign-in method.</p>`);
+						}
+						return isAvailable
+								? `<form method="post" action="/account/sign-in-methods/${provider.toLowerCase()}">${csrfField(csrf)}<button type="submit">Connect ${name}</button></form>`
+								: `<p>${name} connection is unavailable.</p>`;
+				};
 				const body = `<p>Your sign-in methods:</p><ul>${methods.map(method =>
 						`<li>${escapeHtml(method.type === "HAPI_EMAIL" ? "Email OTP" : method.type)}</li>`).join("")}</ul>` +
 						(!recentAuthentication.satisfied ? '<p>Sign in again before changing your sign-in methods.</p><p><a href="/account/sign-in-methods/reauthenticate">Reauthenticate</a></p>' :
-						google ? "<p>Google is connected to this HAPI ID.</p>" :
-						available ? `<form method="post" action="/account/sign-in-methods/google">${csrfField(csrf)}<button type="submit">Connect Google</button></form>` :
-						"<p>Google connection is unavailable.</p>") +
-						(google && canUnlink[google.id] && google.externalIdentityId
-								? `<form id="disconnect-google" data-id="${escapeHtml(google.externalIdentityId)}">${csrfField(csrf)}<button type="submit" class="secondary">Disconnect Google</button></form><p id="disconnect-status" role="status" aria-live="polite"></p>`
-								: google ? "<p>Google cannot be disconnected because it is your last sign-in method.</p>" : "");
-				const script = google && canUnlink[google.id] && google.externalIdentityId ? `
+						methodMarkup("GOOGLE", google, available) + methodMarkup("APPLE", apple, appleAvailable));
+				const disconnectable = [
+						...(google && canUnlink[google.id] && google.externalIdentityId ? [{ provider: "GOOGLE" as const, name: "Google" }] : []),
+						...(apple && canUnlink[apple.id] && apple.externalIdentityId ? [{ provider: "APPLE" as const, name: "Apple" }] : [])
+				];
+				const script = disconnectable.length ? `
 (() => {
-		const form = document.getElementById("disconnect-google");
-		const status = document.getElementById("disconnect-status");
-		form.addEventListener("submit", async (event) => {
+		${disconnectable.map(({ provider, name }) => `
+		const form${provider} = document.getElementById("disconnect-${provider.toLowerCase()}");
+		const status${provider} = document.getElementById("${provider === "GOOGLE" ? "disconnect-status" : "disconnect-apple-status"}");
+		form${provider}.addEventListener("submit", async (event) => {
 				event.preventDefault();
-				if (!window.confirm("Disconnect Google? You will no longer be able to sign in with Google.")) return;
-				const button = form.querySelector("button");
+				if (!window.confirm("Disconnect ${name}? You will no longer be able to sign in with ${name}.")) return;
+				const button = form${provider}.querySelector("button");
 				button.disabled = true;
 				try {
-						const response = await fetch("/account/authentication-methods/" + encodeURIComponent(form.dataset.id), {
-								method: "DELETE", headers: { "x-hapi-csrf": form.querySelector('input[name="csrf"]').value }
+						const response = await fetch("/account/authentication-methods/" + encodeURIComponent(form${provider}.dataset.id), {
+								method: "DELETE", headers: { "x-hapi-csrf": form${provider}.querySelector('input[name="csrf"]').value }
 						});
 						if (response.status === 428) { window.location.assign("/account/sign-in-methods/reauthenticate"); return; }
 						if (!response.ok) {
-								status.textContent = response.status === 409 ? "Google cannot be disconnected because it is your last sign-in method." : "Google could not be disconnected. Please try again.";
+								status${provider}.textContent = response.status === 409 ? "${name} cannot be disconnected because it is your last sign-in method." : "${name} could not be disconnected. Please try again.";
 								button.disabled = false;
 								return;
 						}
 						window.location.assign("/account/sign-in-methods");
 				} catch {
-						status.textContent = "Google could not be disconnected. Please try again.";
+						status${provider}.textContent = "${name} could not be disconnected. Please try again.";
 						button.disabled = false;
 				}
 		});
+		`).join("")}
 })();` : undefined;
 				const page = renderHapiPage({ title: "Manage Sign-In Methods", heading: "Manage Sign-In Methods", body,
 						script, connectSelf: Boolean(script) });
@@ -398,6 +434,23 @@ export async function registerAccountAuthenticationMethodRoutes(
 				const authorization = authorizationFor("GOOGLE");
 				if (!authorization) return reply.code(404).send({ error: "linking_disabled" });
 				const transaction = await startLink(context.session, "GOOGLE", reply);
+				if (!transaction) return reply;
+				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+						.redirect(authorization.buildAuthorizationUrl(transaction), 303);
+		});
+
+		app.post("/account/sign-in-methods/apple", { bodyLimit: 4096 }, async (request, reply) => {
+				if (!enabled() || !featureFlags.isPersistentSessionsEnabled() || !featureFlags.isAppleFederationEnabled()) {
+						return reply.code(404).send({ error: "not_found" });
+				}
+				const body = (request.body ?? {}) as Record<string, unknown>;
+				const context = await authenticate(request, reply, { mutation: true, stepUp: true,
+						csrf: typeof body.csrf === "string" ? body.csrf : "" });
+				if (!context) return reply;
+				if (!await appleAccountAllowed(context.session)) return reply.code(403).send({ error: "apple_link_not_allowed" });
+				const authorization = authorizationFor("APPLE");
+				if (!authorization || !verifierFor("APPLE")) return reply.code(404).send({ error: "linking_disabled" });
+				const transaction = await startLink(context.session, "APPLE", reply);
 				if (!transaction) return reply;
 				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
 						.redirect(authorization.buildAuthorizationUrl(transaction), 303);
@@ -583,17 +636,38 @@ export async function registerAccountAuthenticationMethodRoutes(
 				}
 		});
 		return async (request, reply, transaction, verified) => {
-				if (!featureFlags.isPersistentSessionsEnabled() || !featureFlags.isGoogleFederationEnabled()) {
+				const provider = transaction.provider;
+				if (!enabled() || !featureFlags.isPersistentSessionsEnabled()
+						|| (provider === "GOOGLE" ? !featureFlags.isGoogleFederationEnabled()
+								: provider === "APPLE" ? !featureFlags.isAppleFederationEnabled() : true)) {
 						return reply.code(404).send({ error: "not_found" });
 				}
-				const context = await authenticate(request, reply, { mutation: true, stepUp: true, csrf: readCsrfCookie(request) });
-				if (!context) return reply;
-				if (transaction.purpose !== "link" || transaction.provider !== "GOOGLE" || verified.provider !== "GOOGLE"
-						|| transaction.sessionId !== context.session.id
-						|| transaction.identitySubjectId !== context.session.identitySubjectId) {
+				if (transaction.purpose !== "link" || verified.provider !== provider
+						|| !transaction.sessionId || !transaction.identitySubjectId) {
 						return reply.code(400).send({ error: "invalid_transaction" });
 				}
-				if (!await linkVerified(context.session, verified, reply, true)) return reply;
+				if (provider === "GOOGLE") {
+						const context = await authenticate(request, reply, {
+								mutation: true, stepUp: true, csrf: readCsrfCookie(request) });
+						if (!context) return reply;
+						if (transaction.sessionId !== context.session.id
+								|| transaction.identitySubjectId !== context.session.identitySubjectId) {
+								return reply.code(400).send({ error: "invalid_transaction" });
+						}
+						if (!await linkVerified(context.session, verified, reply, true)) return reply;
+				} else {
+						// Apple form_post is cross-site, so SameSite=Lax session/CSRF cookies are
+						// intentionally absent. The single-use state consumes a session-bound link
+						// transaction; revalidate that exact session and its recent-auth window here.
+						const session = (await deps().sessions.listActiveSessions(transaction.identitySubjectId))
+								.find((candidate) => candidate.id === transaction.sessionId);
+						const authenticatedAt = Date.parse(session?.authenticatedAt ?? "");
+						const age = Date.now() - authenticatedAt;
+						if (!session || age < 0 || age > RECENT_AUTHENTICATION_MAX_AGE_MS) {
+								return reply.code(428).send({ error: "step_up_required" });
+						}
+						if (!await linkVerified(session, verified, reply, true)) return reply;
+				}
 				return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
 						.redirect("/account/sign-in-methods", 303);
 		};
