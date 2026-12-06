@@ -254,7 +254,8 @@ describe("My HAPI ID", () => {
 						"member-two": [{ name: "Other Member App", status: "verified", connectedAt: now }]
 				};
 				const requested: string[] = [];
-				const app = Fastify();
+				let databaseAvailable = true;
+				const app = Fastify({ logger: false });
 				await registerMemberPortal(app, {
 						sessions: () => sessions,
 						subject: async id => members.find(member => member.id === id),
@@ -263,7 +264,8 @@ describe("My HAPI ID", () => {
 						applications: {
 								listByIdentitySubject: async id => {
 										requested.push(id);
-										return records[id] ?? [];
+										if (!databaseAvailable) throw new Error("private database diagnostics");
+										return { applications: records[id] ?? [], hasMore: false };
 								}
 						}
 				});
@@ -282,6 +284,7 @@ describe("My HAPI ID", () => {
 								{ name: "<Elite+>", status: "verified", connectedAt: now },
 								{ name: "Companion", status: "suspended", connectedAt: now }
 						],
+						hasMore: false,
 						completeness: {
 								enumeratedStatuses: ["verified", "suspended"],
 								registeredApplications: "not_member_connections",
@@ -303,9 +306,22 @@ describe("My HAPI ID", () => {
 				expect(page.body).toContain("Pending ownership proofs");
 				expect(page.body).toContain("Commerce entitlements");
 				expect(page.body).not.toContain("Other Member App");
+				const cspNonce = page.headers["content-security-policy"]?.match(/style-src 'nonce-([^']+)'/)?.[1];
+				expect(cspNonce).toBeTruthy();
+				expect(page.body).toContain(`<style nonce="${cspNonce}">`);
 				expect(page.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
 				expect(page.headers["cache-control"]).toBe("no-store");
-				expect(requested).toEqual(["member-one", "member-one"]);
+				expect(page.headers["referrer-policy"]).toBe("no-referrer");
+				expect(page.headers["x-frame-options"]).toBe("DENY");
+				databaseAvailable = false;
+				const unavailable = await app.inject({ url: "/account/connected-apps/data", headers });
+				expect(unavailable.statusCode).toBe(503);
+				expect(unavailable.json()).toEqual({ error: "CONNECTED_APPLICATIONS_UNAVAILABLE" });
+				expect(unavailable.body).not.toContain("private database diagnostics");
+				const unavailablePage = await app.inject({ url: "/account/connected-apps", headers });
+				expect(unavailablePage.statusCode).toBe(503);
+				expect(unavailablePage.body).not.toContain("private database diagnostics");
+				expect(requested).toEqual(["member-one", "member-one", "member-one", "member-one"]);
 				await app.close();
 		});
 });

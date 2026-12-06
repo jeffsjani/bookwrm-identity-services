@@ -30,6 +30,8 @@ database was not queried, and no production data was inspected or changed.
 `GET /account/connected-apps/data` requires a live HAPI session cookie. The member subject is
 taken exclusively from that session; caller-supplied subject identifiers are ignored. The query
 matches `application_account_links.identity_subject_id` and excludes inactive HAPI subjects.
+The query uses the existing `(identity_subject_id, application_id)` unique index, and reads at
+most 101 rows to return up to 100 connections with an explicit `hasMore` indicator.
 No email matching, external account identifier, credential, token, OIDC client configuration,
 or internal proof material is returned.
 
@@ -44,6 +46,7 @@ Successful response:
       "connectedAt": "2026-12-01T10:00:00.000Z"
     }
   ],
+  "hasMore": false,
   "completeness": {
     "enumeratedStatuses": ["verified", "suspended"],
     "registeredApplications": "not_member_connections",
@@ -72,9 +75,21 @@ configuration is changed by this package.
 
 Synthetic test coverage verifies subject isolation, ignored subject query parameters, active and
 suspended status mapping, authentication, default-off behavior, absence of external account
-identifiers, and safe HTML escaping. Browser coverage checks responsive layouts and WCAG 2.2 AA
-automated accessibility for mobile and desktop. Browser screenshots are synthetic previews and
-must not be interpreted as production member data.
+identifiers, and safe HTML escaping. The PostgreSQL integration suite uses a disposable database
+configured through `HAPI_CONNECTED_APPLICATIONS_TEST_DATABASE_URL`; it verifies the real schema,
+cross-member exclusion, suspension sources, non-enumerable revoked rows, the subject index, and
+the 100-record result cap. Browser coverage checks responsive layouts and WCAG 2.2 AA automated
+accessibility for mobile and desktop. Browser screenshots are synthetic previews and must not be
+interpreted as production member data.
+
+## Synthetic screenshots
+
+- [Desktop connected applications](./Connected-Applications-Desktop.png)
+- [Mobile connected applications — 390px](./Connected-Applications-Mobile-390.png)
+- [Narrow mobile connected applications — 320px](./Connected-Applications-Mobile-320.png)
+- [Verified connection](./Connected-Applications-Verified.png)
+- [Suspended connection](./Connected-Applications-Suspended.png)
+- [No completed connections recorded](./Connected-Applications-Empty.png)
 
 ## Package 4 readiness
 

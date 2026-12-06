@@ -9,8 +9,15 @@ export type ConnectedApplication = {
 	connectedAt: string;
 };
 
+export type ConnectedApplicationsPage = {
+	applications: ConnectedApplication[];
+	hasMore: boolean;
+};
+
+export const CONNECTED_APPLICATIONS_PAGE_SIZE = 100;
+
 export interface ConnectedApplicationsRepository {
-	listByIdentitySubject(identitySubjectId: string): Promise<ConnectedApplication[]>;
+	listByIdentitySubject(identitySubjectId: string): Promise<ConnectedApplicationsPage>;
 }
 
 type ConnectedApplicationRow = {
@@ -28,7 +35,7 @@ function toIsoString(value: string | Date): string {
 export class PostgresConnectedApplicationsRepository implements ConnectedApplicationsRepository {
 	constructor(private readonly client: PostgresClient = getPostgresPool()) {}
 
-	async listByIdentitySubject(identitySubjectId: string): Promise<ConnectedApplication[]> {
+	async listByIdentitySubject(identitySubjectId: string): Promise<ConnectedApplicationsPage> {
 		const result = await this.client.query<ConnectedApplicationRow>(
 			`SELECT a.name, l.status AS link_status, a.status AS application_status, t.status AS tenant_status,
 				l.created_at
@@ -37,16 +44,21 @@ export class PostgresConnectedApplicationsRepository implements ConnectedApplica
 			 JOIN applications a ON a.id = l.application_id
 			 JOIN tenants t ON t.id = a.tenant_id
 			 WHERE l.identity_subject_id = $1
-			 ORDER BY l.created_at ASC, a.name ASC`,
-			[identitySubjectId]
+			 ORDER BY l.created_at ASC, a.name ASC
+			 LIMIT $2`,
+			[identitySubjectId, CONNECTED_APPLICATIONS_PAGE_SIZE + 1]
 		);
 
-		return result.rows.map(row => ({
-			name: row.name,
-			status: row.link_status === "active" && row.application_status === "active" && row.tenant_status === "active"
-				? "verified"
-				: "suspended",
-			connectedAt: toIsoString(row.created_at)
-		}));
+		const hasMore = result.rows.length > CONNECTED_APPLICATIONS_PAGE_SIZE;
+		return {
+			applications: result.rows.slice(0, CONNECTED_APPLICATIONS_PAGE_SIZE).map(row => ({
+				name: row.name,
+				status: row.link_status === "active" && row.application_status === "active" && row.tenant_status === "active"
+					? "verified"
+					: "suspended",
+				connectedAt: toIsoString(row.created_at)
+			})),
+			hasMore
+		};
 	}
 }

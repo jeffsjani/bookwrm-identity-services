@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { configuration } from "../config/ConfigurationService.js";
 import { featureFlags } from "../config/FeatureFlagService.js";
-import type { ConnectedApplication, ConnectedApplicationsRepository } from "../identity/ConnectedApplicationsRepository.js";
+import {
+	CONNECTED_APPLICATIONS_PAGE_SIZE,
+	type ConnectedApplicationsPage,
+	type ConnectedApplicationsRepository
+} from "../identity/ConnectedApplicationsRepository.js";
 import { PostgresConnectedApplicationsRepository } from "../identity/ConnectedApplicationsRepository.js";
 import { identityFederationService } from "../identity/IdentityFederationService.js";
 import { identityRegistry } from "../identity/IdentityRegistry.js";
@@ -55,20 +59,24 @@ const readableDate = (value: string): string | undefined => {
 		return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(date) : undefined;
 };
 
-function renderConnectedApplicationsPage(applications: ConnectedApplication[]): { html: string; csp: string } {
+function renderConnectedApplicationsPage({ applications, hasMore }: ConnectedApplicationsPage): { html: string; csp: string } {
 	const rows = applications.map(application => {
 		const status = application.status === "verified" ? "Verified" : "Suspended";
 		const date = escapeHtml(application.connectedAt.slice(0, 10));
 		return `<article class="application-card"><div><h2>${escapeHtml(application.name)}</h2><p>Connected ${date}</p></div>
 <span class="application-status${application.status === "suspended" ? " suspended" : ""}">${status}</span></article>`;
 	}).join("");
-	const content = rows || '<div class="ecosystem"><h2>No completed application connections</h2><p>No completed connections are currently recorded for this HAPI ID.</p></div>';
+	const content = rows || '<div class="ecosystem"><h2>No completed connections recorded</h2><p>No completed connections are currently recorded for this HAPI ID.</p></div>';
+	const moreNote = hasMore
+		? `<p class="coverage-note">Showing the first ${CONNECTED_APPLICATIONS_PAGE_SIZE} completed connections. Additional links may be recorded.</p>`
+		: "";
 	const nonce = randomBytes(16).toString("base64");
 	const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Connected applications | My HAPI ID</title><style nonce="${nonce}">${style}</style></head>
 <body><header><div class="top"><a class="brand" href="/account">HAPI ID</a><span class="tag">Member account</span></div></header>
 <main><section class="intro"><div><span class="eyebrow">My HAPI ID &middot; Connections</span><h1>Connected applications</h1><p class="tagline">See the HAPI applications linked to your identity.</p></div></section>
 <section aria-labelledby="connections-heading"><div class="section-head"><div><span class="eyebrow">Your connections</span><h2 id="connections-heading">Application status</h2><p>Only completed links recorded for this HAPI ID are shown.</p></div></div>
 <div class="application-list">${content}</div>
+${moreNote}
 <aside class="coverage-note" aria-label="Important connection information"><p>Pending ownership proofs and previously revoked connections are not available in the current connection records, so they may not appear here.</p><p>Application links do not indicate active sign-in sessions or Commerce entitlements.</p></aside>
 <a class="back-link" href="/account">&larr; Back to My HAPI ID</a></section></main><footer>Secured by HAPI ID</footer></body></html>`;
 	return {
@@ -201,12 +209,25 @@ export async function registerMemberPortal(app: FastifyInstance, dependencies: P
 
 		const connectedApplicationsEnabled = () => featureFlags.isConnectedApplicationsEnabled();
 		const connectedApplicationsRepository = () => dependencies.applications ?? new PostgresConnectedApplicationsRepository();
+		const listConnectedApplications = async (identitySubjectId: string, request: FastifyRequest, reply: FastifyReply) => {
+				try {
+						return await connectedApplicationsRepository().listByIdentitySubject(identitySubjectId);
+				} catch (error) {
+						request.log.error({
+								event: "CONNECTED_APPLICATIONS_UNAVAILABLE",
+								cause: error instanceof Error ? error.name : "UnknownError"
+						}, "Connected applications could not be loaded");
+						reply.code(503).send({ error: "CONNECTED_APPLICATIONS_UNAVAILABLE" });
+						return undefined;
+				}
+		};
 
 		app.get("/account/connected-apps", async (request, reply) => {
 				if (!connectedApplicationsEnabled()) return reply.code(404).send({ error: "not_found" });
 				const context = await authenticate(request, reply);
 				if (!context) return reply;
-				const applications = await connectedApplicationsRepository().listByIdentitySubject(context.subject.id);
+				const applications = await listConnectedApplications(context.subject.id, request, reply);
+				if (!applications) return reply;
 				const page = renderConnectedApplicationsPage(applications);
 				return reply.header("Content-Security-Policy", page.csp)
 						.type("text/html; charset=utf-8").send(page.html);
@@ -216,9 +237,12 @@ export async function registerMemberPortal(app: FastifyInstance, dependencies: P
 				if (!connectedApplicationsEnabled()) return reply.code(404).send({ error: "not_found" });
 				const context = await authenticate(request, reply);
 				if (!context) return reply;
-				const applications = await connectedApplicationsRepository().listByIdentitySubject(context.subject.id);
+				const result = await listConnectedApplications(context.subject.id, request, reply);
+				if (!result) return reply;
+				const { applications, hasMore } = result;
 				return {
 						applications,
+						hasMore,
 						completeness: {
 								enumeratedStatuses: ["verified", "suspended"],
 								registeredApplications: "not_member_connections",
