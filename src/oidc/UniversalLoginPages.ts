@@ -4,6 +4,8 @@ import {
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { featureFlags } from "../config/FeatureFlagService.js";
+import { HAPI_ICONS } from "../presentation/HapiDesignSystem.js";
 
 export type RenderedLoginPage = RenderedHapiPage;
 
@@ -15,6 +17,10 @@ function webauthnBrowserBundle(): string {
 }
 
 function render(title: string, heading: string, body: string, script?: string, brand?: ClientBrand): RenderedLoginPage {
+	if (featureFlags.isMagicalLoginUiEnabled()) {
+		const safeHeading = heading.startsWith("Sign in to ") ? "Sign in" : heading;
+		return renderHapiPage({ title: `${safeHeading} | HAPI ID`, heading: safeHeading, body, script, brand, universal: true });
+	}
 	return renderHapiPage({ title, heading, body, script, brand });
 }
 
@@ -22,21 +28,22 @@ const heading = (tenantName?: string) => tenantName ? `Sign in to ${tenantName}`
 
 export function chooserPage(input: { tenantName?: string; clientId?: string; csrf: string; emailAvailable: boolean; faceAvailable?: boolean; appleAvailable?: boolean; googleAvailable?: boolean; passkeyAvailable?: boolean; continueAs?: string; manageSignIn?: boolean; error?: string }): RenderedLoginPage {
 	const brand = brandForClient(input.clientId);
+	const premium = featureFlags.isMagicalLoginUiEnabled();
 	// Bookwrm Face is not certified for this release. A future caller must establish
 	// client/release capability and returning-user enrollment before opting in.
 	const faceAvailable = input.faceAvailable ?? !brand;
 	// V2-D: an existing valid HAPI session lets the returning user continue without re-authenticating.
 	const continueAs = input.continueAs
-		? `<form method="post" action="/login/continue">${csrfField(input.csrf)}<button type="submit">Continue as ${escapeHtml(input.continueAs)}</button></form>` : "";
+		? `${premium ? `<div class="returning"><p>Continue as ${escapeHtml(input.continueAs)}</p></div>` : ""}<form method="post" action="/login/continue">${csrfField(input.csrf)}<button type="submit">${premium ? "Continue" : `Continue as ${escapeHtml(input.continueAs)}`}</button></form>` : "";
 	const manage = input.manageSignIn ? `<p><a href="/account/sign-in-methods">Manage Sign-In Methods</a></p>` : "";
 	const email = input.emailAvailable
-		? `<form method="get" action="/login/email"><button type="submit"${continueAs ? ' class="secondary"' : ""}>${brand && !faceAvailable && !input.appleAvailable && !input.googleAvailable && !input.passkeyAvailable && !continueAs ? "Continue" : "Continue with Email"}</button></form>` : "";
+		? `<form method="get" action="/login/email"><button type="submit"${premium ? ' class="method-button"' : continueAs ? ' class="secondary"' : ""}>${premium ? `${HAPI_ICONS.Email} Continue with Email` : brand && !faceAvailable && !input.appleAvailable && !input.googleAvailable && !input.passkeyAvailable && !continueAs ? "Continue" : "Continue with Email"}</button></form>` : "";
 	// V2-D federated sign-in launches: server-side POSTs that mint the provider transaction; the
 	// browser never sees or chooses state/nonce values.
 	const apple = input.appleAvailable
-		? `<form method="post" action="/login/federated/apple">${csrfField(input.csrf)}<button type="submit" class="secondary">Continue with Apple</button></form>` : "";
+		? `<form method="post" action="/login/federated/apple">${csrfField(input.csrf)}<button type="submit" class="${premium ? "method-button" : "secondary"}">${premium ? HAPI_ICONS.Apple : ""}Continue with Apple</button></form>` : "";
 	const google = input.googleAvailable
-		? `<form method="post" action="/login/federated/google">${csrfField(input.csrf)}<button type="submit" class="secondary">Continue with Google</button></form>` : "";
+		? `<form method="post" action="/login/federated/google">${csrfField(input.csrf)}<button type="submit" class="${premium ? "method-button google" : "secondary"}">${premium ? HAPI_ICONS.Google : ""}Continue with Google</button></form>` : "";
 	const face = faceAvailable
 		? `<form method="post" action="/login/face">${csrfField(input.csrf)}<button type="submit" class="secondary">Continue with Face</button></form>` : "";
 	if (input.passkeyAvailable) {
@@ -66,11 +73,22 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 	button.addEventListener("click", () => authenticate());
 	manage.addEventListener("click", () => authenticate("manage"));
 })();`;
+		const passkey = `<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="${premium ? "method-button" : "secondary"}">${premium ? HAPI_ICONS.Passkeys : ""}Continue with Passkey</button>
+<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button></form><p id="passkey-login-status" role="status" aria-live="polite"></p>`;
+		if (premium) {
+			const choices = `${apple}${google}${passkey}${email}${face}`;
+			return renderHapiPage({ title: "Sign in | HAPI ID", heading: "Welcome to HAPI ID", universal: true, brand,
+				body: `${alert(input.error)}<p>One identity. Every HAPI experience.</p>${continueAs}${continueAs ? `<details><summary>Use another account</summary>${choices}</details>` : choices}${manage}`,
+				script, connectSelf: true });
+		}
 		return renderHapiPage({ title: heading(input.tenantName), heading: brand ? `Welcome to ${brand.brandName}` : heading(input.tenantName),
 			body: `${alert(input.error)}<p>${brand ? "Let's get you securely into your account." : "Choose how you want to sign in."}</p>
-${continueAs}${email}<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="secondary">Continue with Passkey</button>
-<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button></form>
-<p id="passkey-login-status" role="status" aria-live="polite"></p>${apple}${google}${face}${manage}`, script, brand, connectSelf: true });
+${continueAs}${email}${passkey}${apple}${google}${face}${manage}`, script, brand, connectSelf: true });
+	}
+	if (premium) {
+		const choices = `${apple}${google}${email}${face}`;
+		return renderHapiPage({ title: "Sign in | HAPI ID", heading: "Welcome to HAPI ID", universal: true, brand,
+			body: `${alert(input.error)}<p>One identity. Every HAPI experience.</p>${continueAs}${continueAs && choices ? `<details><summary>Use another account</summary>${choices}</details>` : choices || (continueAs ? "" : "<p>Sign-in is currently unavailable. Please try again later.</p>")}${manage}` });
 	}
 	return render(heading(input.tenantName), brand ? `Welcome to ${brand.brandName}` : heading(input.tenantName), `${alert(input.error)}
 <p>${brand ? "Let's get you securely into your account." : "Choose how you want to sign in."}</p>${continueAs}${email}${apple}${google}${face}${manage}`,
@@ -96,6 +114,10 @@ ${input.linkOnly ? "" : `<form method="post" action="/login/federated/complete">
 
 export function emailPage(input: { tenantName?: string; clientId?: string; csrf: string; error?: string }): RenderedLoginPage {
 	const brand = brandForClient(input.clientId);
+	if (featureFlags.isMagicalLoginUiEnabled()) return renderHapiPage({ title: "Email sign-in | HAPI ID", heading: "Your email address", brand, universal: true,
+		body: `${alert(input.error)}<p>We'll send you a one-time code to continue.</p><form method="post" action="/login/email">${csrfField(input.csrf)}
+<label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" maxlength="320" required autofocus>
+<button type="submit">Send my code</button></form><p><a href="/login">Choose another way to sign in</a></p>` });
 	const content = brand
 		? `${alert(input.error)}
 <p class="progress">STEP 1 OF 2</p><div class="step-heading">Confirm your email</div>
@@ -118,6 +140,12 @@ export function codePage(input: { tenantName?: string; clientId?: string; csrf: 
 	const consent = input.connectApple
 		? `<label><input type="checkbox" name="connect_apple" value="yes" required> I authorize connecting this Apple sign-in to my existing HAPI account.</label>`
 		: "";
+	if (featureFlags.isMagicalLoginUiEnabled()) return renderHapiPage({ title: "Check your inbox | HAPI ID", heading: "Check your inbox", brand, universal: true,
+		body: `${alert(input.error)}${alert(input.notice, "notice")}<p>Enter the code we sent to your email address.</p>
+<form id="otp-form" method="post" action="/login/email/code" aria-busy="false">${csrfField(input.csrf)}
+<label for="code">Verification code</label><input class="otp-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required autofocus>${consent}
+<button id="otp-submit" type="submit">Verify and continue</button></form><form id="resend-form" method="post" action="/login/email/resend" aria-busy="false">${csrfField(input.csrf)}<button id="resend-submit" type="submit" class="secondary">Resend code</button></form>
+<p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Use a different email</a></p>`, script: OTP_SUBMIT_SCRIPT });
 	const content = brand
 		? `${alert(input.error)}${alert(input.notice, "notice")}
 <p class="progress">STEP 2 OF 2</p><p>We sent a verification code to the email address you entered.</p>
@@ -194,7 +222,7 @@ export function passkeyOfferPage(input: { tenantName?: string; clientId?: string
 		}
 	});
 })();`;
-	return renderHapiPage({ title: heading(input.tenantName), heading: "Add a passkey", body: `
+	return renderHapiPage({ title: featureFlags.isMagicalLoginUiEnabled() ? "Add a passkey | HAPI ID" : heading(input.tenantName), heading: "Add a passkey", universal: featureFlags.isMagicalLoginUiEnabled(), body: `
 <p>Add a passkey for future sign-in.</p>
 <label for="passkey-name">Passkey name</label>
 <input id="passkey-name" type="text" maxlength="80" required placeholder="For example, personal phone">

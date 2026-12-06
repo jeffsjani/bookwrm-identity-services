@@ -15,6 +15,7 @@ import { OIDCService, type OIDCClient } from "../src/oidc/OIDCService.js";
 import { AuthorizationInteractionStore, AUTHORIZATION_INTERACTION_TTL_MS } from "../src/oidc/AuthorizationInteractionStore.js";
 import type { AuthenticationProvider, PendingAuthorizationContext } from "../src/authentication/AuthenticationProvider.js";
 import { EmailVerificationService } from "../src/email/EmailVerificationService.js";
+import { VerificationError } from "../src/email/VerificationChallenge.js";
 import { InMemoryVerificationChallengeRepository } from "../src/email/InMemoryVerificationChallengeRepository.js";
 import { InMemoryEmailDeliveryProvider } from "../src/email/EmailDeliveryProvider.js";
 import { VerificationSecrets } from "../src/email/VerificationSecrets.js";
@@ -119,6 +120,7 @@ async function emailFixture(options: { emailInteractive?: boolean; clientId?: st
 	const redirectUri = options.redirectUri ?? REDIRECT;
 	const clientSecret = options.console ? CLIENT_SECRET.padEnd(40, "x") : CLIENT_SECRET;
 	const knownEmail = options.knownEmail ?? KNOWN_EMAIL;
+	await getRedisClient().del(oidcRedisKey("ratelimit:ip:127.0.0.1"), oidcRedisKey(`ratelimit:client:${clientId}`));
 	const tenantId = randomUUID();
 	const applicationId = randomUUID();
 	const tenants = new InMemoryTenantRepository();
@@ -456,7 +458,19 @@ describe("Staging browser console", () => {
 });
 
 describe("H6 Universal Login", () => {
-	afterEach(() => { setFlag(undefined); vi.restoreAllMocks(); });
+	afterEach(() => { delete process.env.HAPI_MAGICAL_LOGIN_UI_ENABLED; setFlag(undefined); vi.restoreAllMocks(); });
+
+	it.each([{ prompt: "login" }, { max_age: "0" }, { max_age: "600" }])("fails closed for unsupported fresh authentication requests: %s", async parameters => {
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-verifier", parameters)}` });
+			expect(response.statusCode).toBe(400);
+			expect(response.json()).toMatchObject({ error: "invalid_request" });
+			expect(cookieFrom(response)).toBeUndefined();
+			expect(await f.subjects.list()).toHaveLength(1);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
 
 	it.each([
 		{ email: KNOWN_EMAIL, purpose: "AUTHENTICATION", h5: "false" },
@@ -593,6 +607,32 @@ describe("H6 Universal Login", () => {
 			expect(chooser.body).not.toContain(CLIENT_SECRET);
 			expect(chooser.body).not.toContain("ul-nonce-123");
 		} finally { await f.app.close(); }
+	});
+
+	it("completes Email OTP through the premium UI without creating another identity", async () => {
+		process.env.HAPI_MAGICAL_LOGIN_UI_ENABLED = "true";
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			const verifier = "premium-email-" + randomUUID();
+			const interaction = await beginInteraction(f, verifier);
+			expect(interaction.chooser.body).toContain("Welcome to HAPI ID");
+			const emailForm = await f.app.inject({ method: "GET", url: "/login/email", headers: interaction.cookie });
+			expect(emailForm.body).toContain("Your email address");
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const codeForm = await f.app.inject({ method: "GET", url: "/login/email/code", headers: interaction.cookie });
+			expect(codeForm.body).toContain("Check your inbox");
+			const done = await submitCode(f, interaction, f.delivery.messages[0].code);
+			expect(done.statusCode).toBe(303);
+			const callback = new URL(done.headers.location as string);
+			expect(`${callback.origin}${callback.pathname}`).toBe(REDIRECT);
+			expect(callback.searchParams.get("state")).toBe("ul-state-Ω+/=&");
+			const token = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: callback.searchParams.get("code")!, redirect_uri: REDIRECT, code_verifier: verifier } });
+			expect(token.statusCode).toBe(200);
+			expect(decodeJwt(token.json().id_token)).toMatchObject({ sub: f.subject.oidcSubject, nonce: "ul-nonce-123", amr: ["email"] });
+			expect(await f.subjects.list()).toHaveLength(1);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
 	});
 
 	it("Email: authorization → H4 OTP → existing canonical subject → callback → token → userinfo", async () => {
@@ -835,6 +875,24 @@ describe("H6 Universal Login", () => {
 			expect(challenge).toBeDefined();
 			expect(await f.challenges.findById(challenge!.id)).toMatchObject({ purpose: "AUTHENTICATION", status: "CONSUMED" });
 			expect(diagnosticEvents(f.logs).some(event => event.event === "EMAIL_FLOW_FAILED")).toBe(true);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("distinguishes malformed email from non-enumerating access failures", async () => {
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			const interaction = await beginInteraction(f, "email-access-verifier-" + randomUUID());
+			const invalid = await startEmail(f, interaction, "not-an-email");
+			expect(invalid.statusCode).toBe(400);
+			expect(invalid.body).toContain("Enter a valid email address.");
+			vi.spyOn(f.service, "start").mockRejectedValue(new VerificationError("PILOT_ACCESS_DENIED", 403));
+			const denied = await startEmail(f, interaction, KNOWN_EMAIL);
+			expect(denied.statusCode).toBe(400);
+			expect(denied.body).toContain("We couldn&#39;t start sign-in.");
+			expect(denied.body).not.toContain("Enter a valid email address.");
+			expect(denied.body).not.toContain("PILOT_ACCESS_DENIED");
+			expect(await f.subjects.list()).toHaveLength(1);
 		} finally { f.lookup.mockRestore(); await f.app.close(); }
 	});
 

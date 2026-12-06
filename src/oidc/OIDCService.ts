@@ -158,6 +158,8 @@ type AuthorizationQuery = {
 		code_challenge_method?: string;
 		login_hint?: string;
 		idp_hint?: string;
+		prompt?: string | string[];
+		max_age?: string | string[];
 };
 
 const emailAuthorizationSchema = z.object({
@@ -446,6 +448,12 @@ export class OIDCService {
 										reply.code(400);
 										error = "client_id is required";
 										return { error: "invalid_request", error_description: "client_id is required" };
+								}
+								if (request.method === "GET" && this.isUniversalLoginEnabled() &&
+										(query.max_age !== undefined || (query.prompt !== undefined &&
+												(typeof query.prompt !== "string" || query.prompt.split(/\s+/).includes("login"))))) {
+										return reply.code(400).send({ error: "invalid_request",
+												error_description: "Fresh-authentication requests are not supported." });
 								}
 
 								if (!redirectUri) {
@@ -1492,6 +1500,12 @@ export class OIDCService {
 						const registration = await resolveRegisteredClient(interaction.clientId, this.clientAuthority);
 						const externalAllowed = registration.application.allowedAuthenticationMethods.includes("EXTERNAL_OIDC");
 						const continuation = await this.detectSessionContinuation(request);
+						const premium = featureFlags.isMagicalLoginUiEnabled();
+						const method = continuation?.session.authenticationMethod;
+						const canContinue = continuation && (!premium || (method !== "PASSKEY" &&
+								registration.application.allowedAuthenticationMethods.includes(this.applicationMethodFor(method)) &&
+								(method !== "GOOGLE" || Boolean(this.federatedService("GOOGLE"))) &&
+								(method !== "APPLE" || Boolean(this.federatedService("APPLE")))));
 						return send(reply, status, chooserPage({ tenantName: interaction.binding?.tenantName, csrf: interaction.csrf,
 								clientId: interaction.clientId,
 								faceAvailable: registration.application.allowedAuthenticationMethods.includes("PRIVATEID_FACE") ? undefined : false,
@@ -1501,8 +1515,10 @@ export class OIDCService {
 								googleAvailable: externalAllowed && Boolean(this.federatedService("GOOGLE")),
 								passkeyAvailable: featureFlags.isPasskeyAuthenticationEnabled() &&
 										registration.application.allowedAuthenticationMethods.includes("PASSKEY"),
-								...(continuation ? { continueAs: continuation.subject.email ?? continuation.subject.displayName ?? "your account" } : {}),
-								...(continuation && featureFlags.isAccountLinkingApiEnabled() && featureFlags.isGoogleFederationEnabled()
+								...(canContinue ? { continueAs: premium
+										? (continuation.subject.emailVerified && continuation.subject.email ? continuation.subject.email : "your account")
+										: continuation.subject.email ?? continuation.subject.displayName ?? "your account" } : {}),
+								...(canContinue && featureFlags.isAccountLinkingApiEnabled() && featureFlags.isGoogleFederationEnabled()
 										? { manageSignIn: true } : {}),
 								...(errorMessage !== undefined ? { error: errorMessage } : {}) }));
 				};
@@ -1978,7 +1994,7 @@ export class OIDCService {
 								if (interaction && error instanceof VerificationError && error.statusCode < 500) {
 										return send(reply, 400, emailPage({ tenantName: interaction.binding?.tenantName, clientId: interaction.clientId,
 												csrf: interaction.csrf,
-												error: "Enter a valid email address." }));
+												error: "We couldn't start sign-in. Please try again or choose another way to sign in." }));
 								}
 								app.log.error({ event: "UNIVERSAL_LOGIN_EMAIL_UNAVAILABLE" }, "Universal Login email start failed");
 								return unavailable(reply);

@@ -333,7 +333,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 				const body = options.challengeId && options.proof
 						? `<p>Enter the code sent to your email address.</p><form method="post" action="/account/sign-in-methods/reauthenticate/code">${csrfField(csrf)}<input type="hidden" name="challenge" value="${escapeHtml(options.challengeId)}"><input type="hidden" name="proof" value="${escapeHtml(options.proof)}"><label for="code">Verification code</label><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required><button type="submit">Verify</button></form><p><a href="/account/sign-in-methods/reauthenticate">Start again</a></p>`
 						: `<p>Verify the email address you use to sign in to this HAPI ID.</p><form method="post" action="/account/sign-in-methods/reauthenticate">${csrfField(csrf)}<label for="email">Email address</label><input id="email" name="email" type="email" maxlength="320" autocomplete="email" required><button type="submit">Send code</button></form>`;
-				const page = renderHapiPage({ title: "Reauthenticate", heading: "Reauthenticate", body:
+				const page = renderHapiPage({ title: "Reauthenticate", heading: "Reauthenticate", universal: featureFlags.isMagicalLoginUiEnabled(), body:
 						`${alert(options.error)}${body}<p><a href="/account/sign-in-methods">Back to sign-in methods</a></p>`, formActionSelf: true });
 				return reply.code(options.status ?? 200).header("Cache-Control", "no-store")
 						.header("Referrer-Policy", "no-referrer").header("X-Frame-Options", "DENY")
