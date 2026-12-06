@@ -146,6 +146,21 @@ it("renders the Security Center with accessible subject-scoped data at all targe
 						expect(await page.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle)).not.toBe("none");
 						await page.locator(".session strong").last().evaluate(element => { element.textContent = "A".repeat(400); });
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+						await page.setExtraHTTPHeaders({ cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}` });
+						await page.goto(`${address}/account/security`);
+						expect(await page.locator('a[href="/account/sign-in-methods"]').count()).toBe(0);
+						expect(await page.locator(".access-hint").innerText()).toContain("return to your application and sign in again");
+						expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+						expect((await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze()).violations).toEqual([]);
+						if (width === 390) await page.screenshot({ path: join(directory, "management-guidance-390.png"), fullPage: true });
+						await page.setExtraHTTPHeaders({ cookie: "" });
+						const anonymous = await page.goto(`${address}/account/security`);
+						expect(anonymous?.status()).toBe(401);
+						expect(await page.locator("h1").innerText()).toBe("Sign in to continue");
+						expect(await page.locator("main").innerText()).toContain("Return to the application you were using and sign in again");
+						expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+						expect((await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze()).violations).toEqual([]);
+						if (width === 390) await page.screenshot({ path: join(directory, "sign-in-guidance-390.png"), fullPage: true });
 						await context.close();
 				}
 		} finally { await browser.close(); await app.close(); }

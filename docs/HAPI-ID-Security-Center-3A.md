@@ -4,6 +4,8 @@
 
 `/account/security` is read-only and requires `HAPI_SECURITY_CENTER_ENABLED`, `HAPI_MEMBER_PORTAL_ENABLED` and `HAPI_PERSISTENT_SESSIONS_ENABLED`; all default to false. It resolves the active member only from the HAPI session. No provider, client, session, credential or account-linking setting is enabled by these flags. No schema change is included.
 
+Missing, expired, revoked or inactive-subject sessions receive a non-enumerating 401 page directing the member back to their application to sign in again. The page does not accept a return URL or redirect to an unvalidated destination. When account linking is enabled but its session-bound CSRF cookie is absent or invalid, the management link is withheld and the member receives the same safe sign-in guidance.
+
 ## Capability inventory
 
 | Capability | Existing authority | Package 3A |
