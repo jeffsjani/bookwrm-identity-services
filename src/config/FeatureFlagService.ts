@@ -61,6 +61,10 @@ export class FeatureFlagService {
 				return configuration.getFeatureFlag("HAPI_MEMBER_PORTAL_ENABLED", false);
 		}
 
+		isSecurityCenterEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_SECURITY_CENTER_ENABLED", false);
+		}
+
 		isMagicalLoginUiEnabled(): boolean {
 				return configuration.getFeatureFlag("HAPI_MAGICAL_LOGIN_UI_ENABLED", false);
 		}

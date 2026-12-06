@@ -1,12 +1,12 @@
 import Fastify from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
-import { HapiSessionService, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
+import { HapiSessionService, HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import type { IdentitySubject } from "../src/models/IdentitySubject.js";
 import { registerMemberPortal } from "../src/routes/memberPortal.js";
 
-const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED"];
+const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
 const original = Object.fromEntries(flags.map(flag => [flag, process.env[flag]]));
 afterEach(() => {
 		for (const flag of flags) {
@@ -17,6 +17,120 @@ afterEach(() => {
 });
 
 describe("My HAPI ID", () => {
+		it("gates the Security Center and derives its subject only from the session", async () => {
+				for (const flag of flags) delete process.env[flag];
+				process.env.HAPI_MEMBER_PORTAL_ENABLED = "true";
+				process.env.HAPI_PERSISTENT_SESSIONS_ENABLED = "true";
+				configuration.reload();
+				const sessions = new HapiSessionService(new InMemoryHapiSessionRepository());
+				const now = new Date().toISOString();
+				const subject: IdentitySubject = { id: "owner", oidcSubject: "opaque", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "owner@example.test", emailVerified: true, status: "ACTIVE", createdAt: now, updatedAt: now };
+				const seen: string[] = [];
+				const app = Fastify();
+				await registerMemberPortal(app, { sessions: () => sessions, subject: async id => { seen.push(id); return id === subject.id ? subject : undefined; } });
+				const established = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
+				const headers = { cookie: `${HAPI_SESSION_COOKIE}=${established.sessionToken}` };
+				expect((await app.inject({ url: "/account/security", headers })).statusCode).toBe(404);
+				process.env.HAPI_SECURITY_CENTER_ENABLED = "true";
+				configuration.reload();
+				expect((await app.inject({ url: "/account/security" })).statusCode).toBe(401);
+				const response = await app.inject({ url: "/account/security?identitySubjectId=other", headers });
+				expect(response.statusCode).toBe(200);
+				expect(seen).toEqual(["owner"]);
+				expect(response.body).not.toContain(established.sessionToken);
+				expect(response.headers["cache-control"]).toBe("no-store");
+				expect(response.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+				expect((await app.inject({ url: "/account/security/other", headers })).statusCode).toBe(404);
+				process.env.HAPI_MEMBER_PORTAL_ENABLED = "false";
+				configuration.reload();
+				expect((await app.inject({ url: "/account/security", headers })).statusCode).toBe(404);
+				await app.close();
+		});
+
+		it("shows only owned methods, active sessions and safe successful activity", async () => {
+				for (const flag of flags) delete process.env[flag];
+				for (const flag of ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_SECURITY_CENTER_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED"]) process.env[flag] = "true";
+				configuration.reload();
+				const sessions = new HapiSessionService(new InMemoryHapiSessionRepository());
+				const now = new Date().toISOString();
+				const subject: IdentitySubject = { id: "owner", oidcSubject: "opaque", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "owner@example.test", email: "owner@example.test", emailVerified: true, status: "ACTIVE", createdAt: now, updatedAt: now };
+				const current = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
+				const other = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "GOOGLE", deviceLabel: "<Personal phone>" });
+				const revoked = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL", deviceLabel: "Revoked device" });
+				await sessions.logout(revoked.sessionToken);
+				await sessions.establishSession({ identitySubjectId: "another", authenticationMethod: "HAPI_EMAIL", deviceLabel: "Foreign device" });
+				const calls: string[] = [];
+				const app = Fastify();
+				await registerMemberPortal(app, {
+						sessions: () => sessions, subject: async id => { calls.push(id); return id === subject.id ? subject : undefined; },
+						methods: async id => { calls.push(id); return [
+								{ id: "email", identitySubjectId: id, methodType: "HAPI_EMAIL", status: "verified", createdAt: now, updatedAt: now },
+								{ id: "google", identitySubjectId: id, methodType: "GOOGLE", status: "linked", createdAt: now, updatedAt: now },
+								{ id: "apple", identitySubjectId: id, methodType: "APPLE", status: "revoked", createdAt: now, updatedAt: now },
+								{ id: "foreign", identitySubjectId: "another", methodType: "APPLE", status: "linked", createdAt: now, updatedAt: now }
+						]; },
+						passkeys: async id => { calls.push(id); return 2; },
+						audit: async id => { calls.push(id); return [
+								{ id: "audit-secret", identitySubjectId: id, provider: "GOOGLE", providerIssuer: "private-issuer", providerSubjectRef: "private-reference", evidenceReference: "private-evidence", action: "LINK", outcome: "SUCCEEDED", occurredAt: now },
+								{ id: "rejected-secret", identitySubjectId: id, provider: "APPLE", providerIssuer: "private-issuer", providerSubjectRef: "private-reference", action: "UNLINK", outcome: "REJECTED_CONFLICT", occurredAt: now },
+								{ id: "foreign-secret", identitySubjectId: "another", provider: "APPLE", providerIssuer: "private-issuer", providerSubjectRef: "private-reference", action: "LINK", outcome: "SUCCEEDED", occurredAt: now }
+						]; }
+				});
+				const headers = { cookie: `${HAPI_SESSION_COOKIE}=${current.sessionToken}; ${HAPI_CSRF_COOKIE}=${current.csrfToken}` };
+				const response = await app.inject({ url: "/account/security?identitySubjectId=another", headers });
+				expect(response.statusCode).toBe(200);
+				expect(calls).toEqual(["owner", "owner", "owner", "owner"]);
+				expect(response.body).toContain("owner@example.test");
+				expect(response.body).toContain("2 passkeys are registered.");
+				expect(response.body).toContain("Connected &middot; Currently unavailable");
+				expect(response.body).toContain("Not connected &middot; Currently unavailable");
+				expect(response.body).toContain("&lt;Personal phone&gt;");
+				expect(response.body).toContain("Google connected");
+				expect(response.body).toContain('href="/account/sign-in-methods"');
+				const missingCsrf = await app.inject({ url: "/account/security", headers: { cookie: `${HAPI_SESSION_COOKIE}=${current.sessionToken}` } });
+				expect(missingCsrf.statusCode).toBe(200);
+				expect(missingCsrf.body).not.toContain('href="/account/sign-in-methods"');
+				const wrongCsrf = await app.inject({ url: "/account/security", headers: { cookie: `${HAPI_SESSION_COOKIE}=${current.sessionToken}; ${HAPI_CSRF_COOKIE}=wrong` } });
+				expect(wrongCsrf.body).not.toContain('href="/account/sign-in-methods"');
+				process.env.HAPI_GOOGLE_FEDERATION_ENABLED = "true";
+				process.env.HAPI_APPLE_FEDERATION_ENABLED = "true";
+				process.env.HAPI_PASSKEY_AUTHENTICATION_ENABLED = "true";
+				configuration.reload();
+				const enabled = await app.inject({ url: "/account/security", headers });
+				expect(enabled.body).toContain('<strong>Google</strong><span class="state connected">Connected</span>');
+				expect(enabled.body).toContain('<strong>Apple</strong><span class="state">Not connected</span>');
+				expect(enabled.body).toContain('<strong>Passkeys</strong><span class="state connected">Connected</span>');
+				for (const value of ["Foreign device", "Revoked device", "Apple disconnected", "Apple connected", "private-issuer", "private-reference", "private-evidence", current.sessionToken, current.csrfToken, current.session.tokenHash, other.sessionToken, other.session.id]) {
+						expect(response.body).not.toContain(value);
+				}
+				expect(response.body).not.toMatch(/<button|Sign out|Revoke|Add a passkey/i);
+				const home = await app.inject({ url: "/account", headers });
+				expect(home.body).toContain('href="/account/security"');
+				await app.close();
+		});
+
+		it("rejects expired, revoked and inactive-subject sessions", async () => {
+				for (const flag of flags) delete process.env[flag];
+				for (const flag of ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_SECURITY_CENTER_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED"]) process.env[flag] = "true";
+				configuration.reload();
+				let now = Date.now();
+				const sessions = new HapiSessionService(new InMemoryHapiSessionRepository(), undefined, () => new Date(now));
+				const subject: IdentitySubject = { id: "owner", oidcSubject: "opaque", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "owner@example.test", status: "ACTIVE", createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() };
+				const app = Fastify();
+				await registerMemberPortal(app, { sessions: () => sessions, subject: async () => subject, methods: async () => [], passkeys: async () => undefined, audit: async () => [] });
+				const expired = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
+				const expiredHeaders = { cookie: `${HAPI_SESSION_COOKIE}=${expired.sessionToken}` };
+				now = Date.parse(expired.session.absoluteExpiresAt) + 1;
+				expect((await app.inject({ url: "/account/security", headers: expiredHeaders })).statusCode).toBe(401);
+				const revoked = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
+				await sessions.logout(revoked.sessionToken);
+				expect((await app.inject({ url: "/account/security", headers: { cookie: `${HAPI_SESSION_COOKIE}=${revoked.sessionToken}` } })).statusCode).toBe(401);
+				const disabled = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
+				subject.status = "DISABLED";
+				expect((await app.inject({ url: "/account/security", headers: { cookie: `${HAPI_SESSION_COOKIE}=${disabled.sessionToken}` } })).statusCode).toBe(401);
+				await app.close();
+		});
+
 		it("is default-off, requires a session, and only renders the session subject", async () => {
 				for (const flag of flags) delete process.env[flag];
 				configuration.reload();
