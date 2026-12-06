@@ -61,6 +61,10 @@ export class FeatureFlagService {
 				return configuration.getFeatureFlag("HAPI_MEMBER_PORTAL_ENABLED", false);
 		}
 
+		isMagicalLoginUiEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_MAGICAL_LOGIN_UI_ENABLED", false);
+		}
+
 		// Default-empty allowlist of OIDC client ids for which an unlinked Google identity may NOT
 		// register a new HAPI subject (sign-in succeeds only for an already linked identity).
 		isGoogleLinkOnlyClient(clientId: string): boolean {

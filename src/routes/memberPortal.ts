@@ -1,8 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import type { FastifyInstance } from "fastify";
-import { siApple, siGoogle } from "simple-icons";
 import { configuration } from "../config/ConfigurationService.js";
 import { featureFlags } from "../config/FeatureFlagService.js";
 import { identityFederationService } from "../identity/IdentityFederationService.js";
@@ -12,6 +9,7 @@ import { HAPI_SESSION_COOKIE, HapiSessionError, HapiSessionService } from "../id
 import type { IdentitySubject } from "../models/IdentitySubject.js";
 import type { IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
 import { escapeHtml } from "../presentation/HapiPagePresentation.js";
+import { HAPI_DESIGN_TOKENS, HAPI_ICONS as icons } from "../presentation/HapiDesignSystem.js";
 
 type PortalDependencies = {
 		sessions: () => HapiSessionService;
@@ -20,17 +18,8 @@ type PortalDependencies = {
 		passkeys?: (id: string) => Promise<number | undefined>;
 };
 
-const resolveIcon = createRequire(import.meta.url).resolve;
-const lucide = (name: string) => readFileSync(resolveIcon(`lucide-static/icons/${name}.svg`), "utf8")
-		.replace("<svg ", '<svg aria-hidden="true" focusable="false" ');
-const brandIcon = (path: string) => `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
-const icons = {
-		Email: lucide("mail"), Google: brandIcon(siGoogle.path), Apple: brandIcon(siApple.path),
-		Passkeys: lucide("key-round"), arrow: lucide("arrow-right"), verified: lucide("badge-check")
-};
-
 const style = `
-:root{color-scheme:light;--ink:#172b28;--muted:#52645e;--green:#176b4d;--green-dark:#104d39;--line:#d6e1d9;--surface:#fff;--background:#f8faf8;--accent:#b35b2c;--focus:#a8451f}
+:root{${HAPI_DESIGN_TOKENS}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;color:var(--ink);background:var(--background);font-family:"Avenir Next","Trebuchet MS","Segoe UI",sans-serif;font-size:16px}
 a{color:var(--green-dark)}a:focus-visible{outline:3px solid var(--focus);outline-offset:4px}header{background:#153d31;color:#fff}
 .top{max-width:1160px;margin:auto;padding:20px 28px;display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:76px}

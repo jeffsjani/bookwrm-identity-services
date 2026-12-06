@@ -355,11 +355,49 @@ afterEach(() => {
 	configuration.reload();
 	setFlags({ HAPI_UNIVERSAL_LOGIN_ENABLED: undefined, HAPI_APPLE_FEDERATION_ENABLED: undefined,
 		HAPI_GOOGLE_FEDERATION_ENABLED: undefined, HAPI_PERSISTENT_SESSIONS_ENABLED: undefined,
-		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined });
+		HAPI_PASSKEY_AUTHENTICATION_ENABLED: undefined, HAPI_ACCOUNT_LINKING_API_ENABLED: undefined,
+		HAPI_MAGICAL_LOGIN_UI_ENABLED: undefined });
 	vi.restoreAllMocks();
 });
 
 describe("V2-D federated Universal Login (synthetic providers)", () => {
+	it.each(["APPLE", "GOOGLE"] as const)("shows a recoverable cancellation for %s with the premium UI", async provider => {
+		const f = await federatedFixture({ flags: { HAPI_MAGICAL_LOGIN_UI_ENABLED: true } });
+		try {
+			const interaction = await beginInteraction(f, `premium-cancel-${provider.toLowerCase()}`);
+			const launch = await launchProvider(f, interaction, provider);
+			const callback = provider === "APPLE" ? await appleCallback(f, { state: launch.state, error: "access_denied" })
+				: await f.app.inject({ method: "GET", url: `/federation/google/callback?${new URLSearchParams({ state: launch.state, error: "access_denied" })}` });
+			expect(callback.statusCode).toBe(400);
+			expect(callback.body).toContain("Sign-in was cancelled");
+			expect(callback.body).toContain("universal-card");
+			expect(callback.body).toContain('action="/login/federated/');
+			expect(await f.subjects.list()).toHaveLength(0);
+		} finally { await f.app.close(); }
+	});
+
+	it.each(["APPLE", "GOOGLE"] as const)("preserves synthetic %s sign-in with the premium UI", async provider => {
+		const f = await federatedFixture({ flags: { HAPI_MAGICAL_LOGIN_UI_ENABLED: true } });
+		try {
+			const subject = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(), primaryProvider: "HAPI_EMAIL",
+				primaryProviderSubject: "premium@example.test", email: "premium@example.test", emailVerified: true, status: "ACTIVE" });
+			await f.federation.linkExternalIdentity({ identitySubjectId: subject.id, provider,
+				providerIssuer: provider === "APPLE" ? APPLE_ISSUER : GOOGLE_ISSUER, providerSubject: f.identities[provider].sub });
+			const verifier = `premium-${provider.toLowerCase()}-verifier`;
+			const interaction = await beginInteraction(f, verifier);
+			expect(interaction.chooser.body).toContain("Welcome to HAPI ID");
+			const launch = await launchProvider(f, interaction, provider);
+			const callback = provider === "APPLE" ? await appleCallback(f, { state: launch.state, code: launch.code })
+				: await f.app.inject({ method: "GET", url: `/federation/google/callback?${new URLSearchParams({ state: launch.state, code: launch.code })}` });
+			expect(callback.statusCode, callback.body).toBe(303);
+			expect(new URL(callback.headers.location as string).searchParams.get("state")).toBe("rp-state");
+			const token = await exchangeCode(f, callback.headers.location as string, verifier);
+			expect(token.statusCode).toBe(200);
+			expect(decodeJwt(token.json().id_token).sub).toBe(subject.oidcSubject);
+			expect(await f.subjects.list()).toHaveLength(1);
+		} finally { await f.app.close(); }
+	});
+
 	it("confirms Google disconnection and preserves the existing subject, recovery method and audit", async () => {
 		const f = await federatedFixture({ flags: {
 			HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_ACCOUNT_LINKING_API_ENABLED: true
@@ -1463,6 +1501,64 @@ describe("V2-D federated Universal Login (synthetic providers)", () => {
 		const token = await exchangeCode(f, callback.headers.location as string, verifier);
 		expect(token.statusCode).toBe(400);
 		expect(JSON.parse(token.body).error).toBe("invalid_grant");
+	});
+
+	it("shows only eligible returning identity and preserves the bound authorization", async () => {
+		const f = await federatedFixture({ flags: { HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_MAGICAL_LOGIN_UI_ENABLED: true } });
+		try {
+			const email = await enableEmail(f);
+			const authenticatedAt = new Date(Date.now() - 120_000).toISOString();
+			const session = await f.sessions.establishSession({ identitySubjectId: email.subject.id,
+				authenticationMethod: "HAPI_EMAIL", authenticatedAt });
+			const interaction = await beginInteraction(f, "premium-continuation", `; ${HAPI_SESSION_COOKIE}=${session.sessionToken}`);
+			expect(interaction.chooser.body).toContain(`Continue as ${email.email}`);
+			expect(interaction.chooser.body).toContain("Use another account");
+			expect(interaction.chooser.body).toContain('action="/login/federated/apple"');
+			const response = await f.app.inject({ method: "POST", url: "/login/continue",
+				...form({ csrf: interaction.csrf }, interaction.cookie) });
+			expect(response.statusCode).toBe(303);
+			expect(new URL(response.headers.location as string).origin).toBe(new URL(REDIRECT).origin);
+			const token = await exchangeCode(f, response.headers.location as string, "premium-continuation");
+			const idToken = decodeJwt(JSON.parse(token.body).id_token);
+			expect(idToken.sub).toBe(email.subject.oidcSubject);
+			expect(idToken.auth_time).toBe(Math.floor(Date.parse(authenticatedAt) / 1000));
+			await f.sessions.logout(session.sessionToken);
+			const revoked = await beginInteraction(f, "premium-revoked", `; ${HAPI_SESSION_COOKIE}=${session.sessionToken}`);
+			expect(revoked.chooser.body).not.toContain("Continue as");
+		} finally { await f.app.close(); }
+	});
+
+	it("does not reveal an unverified email or offer a disabled provider session", async () => {
+		const f = await federatedFixture({ flags: { HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_MAGICAL_LOGIN_UI_ENABLED: true,
+			HAPI_GOOGLE_FEDERATION_ENABLED: false } });
+		try {
+			const subject = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(), primaryProvider: "Google",
+				primaryProviderSubject: "synthetic", email: "unverified@example.test", emailVerified: false, status: "ACTIVE" });
+			const session = await f.sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "GOOGLE" });
+			const disabled = await beginInteraction(f, "premium-disabled", `; ${HAPI_SESSION_COOKIE}=${session.sessionToken}`);
+			expect(disabled.chooser.body).not.toContain("Continue as");
+			expect(disabled.chooser.body).not.toContain("unverified@example.test");
+			expect(disabled.chooser.body).not.toContain('action="/login/federated/google"');
+			setFlags({ HAPI_GOOGLE_FEDERATION_ENABLED: true });
+			const eligible = await beginInteraction(f, "premium-unverified", `; ${HAPI_SESSION_COOKIE}=${session.sessionToken}`);
+			expect(eligible.chooser.body).toContain("Continue as your account");
+			expect(eligible.chooser.body).not.toContain("unverified@example.test");
+		} finally { await f.app.close(); }
+	});
+
+	it("does not offer continuation for a method excluded by the requesting application", async () => {
+		const f = await federatedFixture({ allowExternal: false, flags: { HAPI_PERSISTENT_SESSIONS_ENABLED: true, HAPI_MAGICAL_LOGIN_UI_ENABLED: true } });
+		try {
+			const subject = await f.subjects.create({ id: randomUUID(), oidcSubject: randomUUID(), primaryProvider: "Google",
+				primaryProviderSubject: "synthetic", email: "verified@example.test", emailVerified: true, status: "ACTIVE" });
+			const session = await f.sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "GOOGLE" });
+			const interaction = await beginInteraction(f, "premium-app-denied", `; ${HAPI_SESSION_COOKIE}=${session.sessionToken}`);
+			expect(interaction.chooser.body).not.toContain("Continue as");
+			expect(interaction.chooser.body).not.toContain("verified@example.test");
+			expect(interaction.chooser.body).not.toContain('action="/login/federated/google"');
+			expect((await f.app.inject({ method: "POST", url: "/login/continue",
+				...form({ csrf: interaction.csrf }, interaction.cookie) })).statusCode).toBe(403);
+		} finally { await f.app.close(); }
 	});
 
 	it("establishes a fixation-safe persistent session and supports returning-user continuation", async () => {
