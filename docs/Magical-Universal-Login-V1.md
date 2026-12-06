@@ -1,0 +1,11 @@
+# Magical Universal Login V1
+
+The new hosted-page presentation is controlled by `HAPI_MAGICAL_LOGIN_UI_ENABLED`, which defaults to false. It does not enable Universal Login, persistent sessions, account linking, Apple, Google or passkeys. The existing presentation remains the fallback. The HAPI ID wordmark, colors and bundled icons are shared with My HAPI ID. Only the existing registered client-brand mapping is used for application branding.
+
+The chooser uses the existing application and provider availability decisions and native CSRF-protected forms. Returning-session labels show verified email only; unverified contact details are not shown. Sessions whose method is unavailable for the application or disabled for the provider are not offered for continuation. The existing continuation endpoint still revalidates the session and application method and retains the original authentication time. Existing account-management step-up, federation state/nonce, PKCE and provider CSP rules remain in force.
+
+The existing Universal Login authorization path did not retain or enforce OIDC `prompt=login` or `max_age`. It now rejects these unsupported fresh-authentication requests rather than silently continuing a session. Supporting those parameters as full fresh-login ceremonies remains a backend capability gap. Other recent-authentication ceremonies continue to use their existing implementation. No database changes are included.
+
+Invalid email syntax remains distinct from application or pilot access failures. Access failures use a generic browser message, while the existing internal reason-code diagnostics are retained. The existing email OTP, resend, provider cancellation, session expiry and redirect handlers remain authoritative.
+
+The synthetic browser test covers 320, 375, 390, 430, 768 and 1440 pixel viewports, keyboard focus, reduced motion, automated axe checks and intercepted provider destinations. Automated checks are not a full manual accessibility audit. Screenshots and a static synthetic preview are written to the system temporary directory under `hapi-magical-login-preview`. The 39 existing passkey PostgreSQL/Redis integration tests require dedicated infrastructure and remain skipped when it is unavailable.
