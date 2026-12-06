@@ -43,7 +43,10 @@ describe("My HAPI ID", () => {
 				expect(response.body).not.toContain(established.session.csrfTokenHash);
 				expect(response.body).not.toContain("Connect Google");
 				expect(response.body).not.toContain('href="/account/sign-in-methods"');
-				expect(response.body).toContain("Provider off");
+				expect(response.body).toContain("Currently unavailable");
+				expect(response.body).not.toContain("Provider off");
+				expect(response.body).not.toContain("Profile editing not yet available");
+				expect(response.body).not.toContain("Recovery settings are not available yet");
 				expect(response.headers["cache-control"]).toBe("no-store");
 				expect(response.headers["set-cookie"]).toBeUndefined();
 				expect((await app.inject({ url: "/account/member-two", headers })).statusCode).toBe(404);
@@ -77,9 +80,9 @@ describe("My HAPI ID", () => {
 				const response = await app.inject({ url: "/account", headers });
 				expect(response.statusCode).toBe(200);
 				expect(seen).toEqual(["owner", "owner"]);
-				expect(response.body).toContain('<strong>Google</strong><span class="state connected">Connected &middot; Provider off</span>');
-				expect(response.body).toContain('<strong>Apple</strong><span class="state">Not connected &middot; Provider off</span>');
-				expect(response.body).toContain('<strong>Passkeys</strong><span class="state connected">Connected &middot; Provider off</span>');
+				expect(response.body).toContain('<strong>Google</strong><span class="state connected">Connected &middot; Currently unavailable</span>');
+				expect(response.body).toContain('<strong>Apple</strong><span class="state">Not connected &middot; Currently unavailable</span>');
+				expect(response.body).toContain('<strong>Passkeys</strong><span class="state connected">Connected &middot; Currently unavailable</span>');
 				expect(response.body).toContain('<strong>Email</strong><span class="state">Not connected</span>');
 				expect(response.body).toContain('href="/account/sign-in-methods"');
 				expect(response.body).not.toContain("unverified@example.test");

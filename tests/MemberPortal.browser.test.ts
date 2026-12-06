@@ -53,11 +53,13 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.locator("h1").innerText()).toBe("My HAPI ID");
 						expect(await page.locator(".greeting").innerText()).toBe("Welcome, Alex Morgan");
 						expect(await page.locator(".verified").innerText()).toContain("alex@example.test");
-						expect(await page.locator(".method").filter({ hasText: "Google" }).innerText()).toContain("Connected · Provider off");
-						expect(await page.locator(".method").filter({ hasText: "Apple" }).innerText()).toContain("Not connected · Provider off");
-						expect(await page.locator(".method").filter({ hasText: "Passkeys" }).innerText()).toContain("Connected · Provider off");
+						expect(await page.locator(".method").filter({ hasText: "Google" }).innerText()).toContain("Connected · Currently unavailable");
+						expect(await page.locator(".method").filter({ hasText: "Apple" }).innerText()).toContain("Not connected · Currently unavailable");
+						expect(await page.locator(".method").filter({ hasText: "Passkeys" }).innerText()).toContain("Connected · Currently unavailable");
 						expect(await page.locator(".method-icon svg").count()).toBe(4);
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+						expect(await page.locator(".state, .greeting, .verified, .primary").evaluateAll(elements => elements.every(element =>
+								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
 						expect(await page.locator(".primary").evaluate(element => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
 						expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior)).toBe("auto");
 						const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
@@ -83,6 +85,8 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						await page.locator(".greeting").evaluate(element => { element.textContent = "A".repeat(400); });
 						await page.locator(".verified").evaluate(element => { element.textContent = `${"a".repeat(200)}@example.test`; });
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+						expect(await page.locator(".greeting, .verified").evaluateAll(elements => elements.every(element =>
+								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
 						await context.close();
 				}
 		} finally {
