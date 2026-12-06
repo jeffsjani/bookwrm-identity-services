@@ -6,4 +6,6 @@ The page reads the subject only from the resolved session, displays an email onl
 
 The identity registry does not expose a verification status for display names. The application-link interface does not provide a member-scoped enumeration of application connections or permissions. Member-facing profile editing and recovery settings are not available. These capabilities are not inferred or fabricated by the portal.
 
-Focused checks: `npx vitest run tests/MemberPortal.test.ts tests/MemberPortal.browser.test.ts`. The browser test uses synthetic, in-memory identities and writes desktop and mobile screenshots to the system temporary directory under `my-hapi-id-preview`.
+The repository does not contain a separate approved HAPI ID logo asset. The portal retains its existing HAPI ID wordmark, uses the hosted-page green palette, and uses standard Lucide and provider marks without substituting a new HAPI logo.
+
+Focused checks: `npx vitest run tests/MemberPortal.test.ts tests/MemberPortal.browser.test.ts`. The browser test uses synthetic, in-memory identities, checks 320, 375, 390, 430, 768 and 1440 pixel viewports, keyboard focus, reduced motion and automated axe WCAG checks. It writes screenshots and a clearly labeled static synthetic preview to the system temporary directory under `my-hapi-id-preview`. Automated checks do not replace a full manual accessibility audit.

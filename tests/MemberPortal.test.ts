@@ -42,6 +42,7 @@ describe("My HAPI ID", () => {
 				expect(response.body).not.toContain(established.session.tokenHash);
 				expect(response.body).not.toContain(established.session.csrfTokenHash);
 				expect(response.body).not.toContain("Connect Google");
+				expect(response.body).not.toContain('href="/account/sign-in-methods"');
 				expect(response.body).toContain("Provider off");
 				expect(response.headers["cache-control"]).toBe("no-store");
 				expect(response.headers["set-cookie"]).toBeUndefined();
