@@ -166,25 +166,72 @@ describe.skipIf(!databaseUrl)("Phase 4 durable multi-client identity and link in
 		const verifier = new PostgresTestOwnershipProofVerifier();
 		const ceremony = new ApplicationAccountLinkCeremony(links, new ApplicationAccountLinkTransactionStore(), verifier);
 		const linkSubjectId = await createLinkSubject();
+		const subjectBefore = await subjects.findById(linkSubjectId);
+		const identityCountBefore = (await pool.query("SELECT count(*)::int AS n FROM identity_subjects")).rows[0].n;
 		const sessionId = randomUUID();
 		const started = await ceremony.start({ identitySubjectId: linkSubjectId, sessionId,
 			authenticationMethod: "HAPI_EMAIL", applicationId: bookwrm, clientId: "BOOKWRM_TEST", consent: true });
 		const issuedAt = Date.now();
+		const externalAccountId = `synthetic-elite-${randomUUID()}`;
 		const proof = verifier.issue({ applicationId: bookwrm, clientId: "BOOKWRM_TEST",
-			externalAccountId: "proof-owned-account", audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
+			externalAccountId, audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
 			transactionId: started.id, nonce: started.nonce, proofId: randomUUID(), issuedAt,
 			expiresAt: issuedAt + 60_000 });
 		const result = await ceremony.complete({ identitySubjectId: linkSubjectId, sessionId,
 			authenticationMethod: "HAPI_EMAIL", transactionId: started.id, ownershipProof: proof });
 		expect(result.created).toBe(true);
 		expect(result.link).toMatchObject({ identitySubjectId: linkSubjectId, applicationId: bookwrm,
-			externalAccountId: "proof-owned-account" });
+			externalAccountId });
 		expect((await pool.query(
 			"SELECT authority, client_id, request_id, authentication_method, result FROM application_account_link_audit WHERE external_account_id=$1",
-			["proof-owned-account"])).rows).toEqual([{
+			[externalAccountId])).rows).toEqual([{
 				authority: "APPLICATION_OWNERSHIP_PROOF", client_id: "BOOKWRM_TEST",
 				request_id: started.id, authentication_method: "HAPI_EMAIL", result: "created"
 			}]);
+		const auditRows = await pool.query(
+			"SELECT to_jsonb(a)::text AS audit_json FROM application_account_link_audit a WHERE a.external_account_id=$1",
+			[externalAccountId]);
+		expect(auditRows.rows).toHaveLength(1);
+		expect(auditRows.rows[0].audit_json).not.toContain(proof);
+		expect(await subjects.findById(linkSubjectId)).toEqual(subjectBefore);
+		expect((await pool.query("SELECT count(*)::int AS n FROM identity_subjects")).rows[0].n).toBe(identityCountBefore);
+
+		const retryStarted = await ceremony.start({ identitySubjectId: linkSubjectId, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: bookwrm, clientId: "BOOKWRM_TEST", consent: true });
+		const retryIssuedAt = Date.now();
+		const retryProof = verifier.issue({ applicationId: bookwrm, clientId: "BOOKWRM_TEST",
+			externalAccountId, audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
+			transactionId: retryStarted.id, nonce: retryStarted.nonce, proofId: randomUUID(), issuedAt: retryIssuedAt,
+			expiresAt: retryIssuedAt + 60_000 });
+		const retry = await ceremony.complete({ identitySubjectId: linkSubjectId, sessionId,
+			authenticationMethod: "HAPI_EMAIL", transactionId: retryStarted.id, ownershipProof: retryProof });
+		expect(retry.created).toBe(false);
+		expect(retry.link.id).toBe(result.link.id);
+
+		const suspendedSubjectId = await createLinkSubject();
+		const suspendedAccountId = `synthetic-suspended-elite-${randomUUID()}`;
+		await pool.query(`INSERT INTO application_account_links
+			(id, identity_subject_id, application_id, external_account_id, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 'suspended', NOW(), NOW())`,
+			[randomUUID(), suspendedSubjectId, bookwrm, suspendedAccountId]);
+		const suspendedStarted = await ceremony.start({ identitySubjectId: suspendedSubjectId, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: bookwrm, clientId: "BOOKWRM_TEST", consent: true });
+		const suspendedIssuedAt = Date.now();
+		const suspendedProof = verifier.issue({ applicationId: bookwrm, clientId: "BOOKWRM_TEST",
+			externalAccountId: suspendedAccountId, audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
+			transactionId: suspendedStarted.id, nonce: suspendedStarted.nonce, proofId: randomUUID(),
+			issuedAt: suspendedIssuedAt, expiresAt: suspendedIssuedAt + 60_000 });
+		await expect(ceremony.complete({ identitySubjectId: suspendedSubjectId, sessionId,
+			authenticationMethod: "HAPI_EMAIL", transactionId: suspendedStarted.id,
+			ownershipProof: suspendedProof })).rejects.toMatchObject({ code: "LINK_CONFLICT" });
+		expect((await pool.query(
+			"SELECT status FROM application_account_links WHERE application_id=$1 AND external_account_id=$2",
+			[bookwrm, suspendedAccountId])).rows).toEqual([{ status: "suspended" }]);
+		await expect(pool.query(`INSERT INTO application_account_links
+			(id, identity_subject_id, application_id, external_account_id, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 'revoked', NOW(), NOW())`,
+			[randomUUID(), linkSubjectId, bookwrm, `synthetic-revoked-${randomUUID()}`]))
+			.rejects.toMatchObject({ code: "23514" });
 
 		const tenant2 = randomUUID(), app2 = randomUUID(), otherClientId = `OTHER_${randomUUID()}`;
 		await tenants.upsert({ id: tenant2, name: "Other", slug: tenant2, status: "active" });
