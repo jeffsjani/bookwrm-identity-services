@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { configuration } from "../config/ConfigurationService.js";
 import { featureFlags } from "../config/FeatureFlagService.js";
+import type { ConnectedApplication, ConnectedApplicationsRepository } from "../identity/ConnectedApplicationsRepository.js";
+import { PostgresConnectedApplicationsRepository } from "../identity/ConnectedApplicationsRepository.js";
 import { identityFederationService } from "../identity/IdentityFederationService.js";
 import { identityRegistry } from "../identity/IdentityRegistry.js";
 import { PostgresPasskeyCredentialRepository } from "../identity/PostgresPasskeyCredentialRepository.js";
@@ -17,6 +19,7 @@ type PortalDependencies = {
 		methods?: (id: string) => Promise<IdentityAuthenticationMethod[]>;
 		passkeys?: (id: string) => Promise<number | undefined>;
 		audit?: (id: string) => Promise<IdentityLinkAuditEntry[]>;
+		applications?: ConnectedApplicationsRepository;
 };
 
 const style = `
@@ -30,9 +33,11 @@ main{max-width:1160px;margin:auto;padding:0 28px 72px}h1,h2,h3,p{margin:0}h1,h2,
 .layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,.8fr);gap:52px;padding-top:42px}.section-head{display:flex;align-items:start;justify-content:space-between;gap:16px;margin-bottom:22px}.section-head h2{margin-top:7px}.section-head p{color:var(--muted);margin-top:8px;font-size:.95rem}
 .methods{border-top:1px solid var(--line)}.method{display:flex;align-items:center;gap:14px;min-height:76px;padding:16px 0;border-bottom:1px solid var(--line)}.method strong{font-size:.95rem;flex:1;min-width:0}.method-icon{width:42px;height:42px;display:flex;align-items:center;justify-content:center;flex:none;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)}.method-icon svg{width:21px;height:21px}.method-icon.google{color:#1a5db4}.state{font-size:.82rem;line-height:1.4;font-weight:700;color:var(--muted);text-align:right}.state.connected{color:var(--green-dark)}
 .side section{margin-bottom:36px}.detail{padding:20px 0;border-top:1px solid var(--line)}.detail p{font-size:.95rem;color:var(--muted);margin-top:7px}.detail span{display:inline-block;margin-top:10px;font-size:.8rem;font-weight:700;color:var(--muted)}.ecosystem{background:#e9f1eb;border-left:3px solid #6f9e84;padding:20px}.ecosystem p{margin-top:8px;color:var(--muted);font-size:.95rem}
+.application-list{display:grid;gap:14px;margin:28px 0}.application-card{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:22px 24px;background:var(--surface);border:1px solid var(--line);border-radius:10px}.application-card h2{font-size:1.1rem}.application-card p{margin-top:7px;color:var(--muted);font-size:.9rem}.application-status{flex:none;padding:7px 11px;border-radius:999px;background:#e6f1e9;color:var(--green-dark);font-size:.8rem;font-weight:800}.application-status.suspended{background:#fff0e6;color:#783c1c}.coverage-note{margin-top:28px;padding:20px 22px;background:#e9f1eb;border-left:3px solid #6f9e84;color:var(--muted);font-size:.9rem}.coverage-note p+p{margin-top:8px}.back-link{display:inline-flex;align-items:center;gap:8px;min-height:44px;margin-top:26px;font-weight:800;text-decoration:none}
 footer{max-width:1160px;margin:auto;padding:0 28px 32px;font-size:.8rem;color:var(--muted)}
 @media(max-width:700px){.top{padding:16px 20px;min-height:68px}.tag{font-size:.7rem}main{padding:0 20px 48px}.intro{grid-template-columns:1fr;gap:26px;padding:38px 0 32px}.intro h1{font-size:2.4rem}.tagline{font-size:1.05rem}.member{padding-left:16px}.layout{grid-template-columns:1fr;gap:38px;padding-top:34px}.side section{margin-bottom:30px}footer{padding:0 20px 28px}}
 @media(max-width:430px){.method{display:grid;grid-template-columns:42px minmax(0,1fr);column-gap:14px;row-gap:3px}.method-icon{grid-row:span 2}.state{grid-column:2;text-align:left}}
+@media(max-width:430px){.application-card{align-items:flex-start;padding:18px 16px;gap:12px}.application-card h2{font-size:1rem}.application-status{font-size:.75rem;padding:6px 9px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{animation:none!important;transition:none!important}}
 `;
 
@@ -49,6 +54,28 @@ const readableDate = (value: string): string | undefined => {
 		const date = new Date(value);
 		return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(date) : undefined;
 };
+
+function renderConnectedApplicationsPage(applications: ConnectedApplication[]): { html: string; csp: string } {
+	const rows = applications.map(application => {
+		const status = application.status === "verified" ? "Verified" : "Suspended";
+		const date = escapeHtml(application.connectedAt.slice(0, 10));
+		return `<article class="application-card"><div><h2>${escapeHtml(application.name)}</h2><p>Connected ${date}</p></div>
+<span class="application-status${application.status === "suspended" ? " suspended" : ""}">${status}</span></article>`;
+	}).join("");
+	const content = rows || '<div class="ecosystem"><h2>No completed application connections</h2><p>No completed connections are currently recorded for this HAPI ID.</p></div>';
+	const nonce = randomBytes(16).toString("base64");
+	const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Connected applications | My HAPI ID</title><style nonce="${nonce}">${style}</style></head>
+<body><header><div class="top"><a class="brand" href="/account">HAPI ID</a><span class="tag">Member account</span></div></header>
+<main><section class="intro"><div><span class="eyebrow">My HAPI ID &middot; Connections</span><h1>Connected applications</h1><p class="tagline">See the HAPI applications linked to your identity.</p></div></section>
+<section aria-labelledby="connections-heading"><div class="section-head"><div><span class="eyebrow">Your connections</span><h2 id="connections-heading">Application status</h2><p>Only completed links recorded for this HAPI ID are shown.</p></div></div>
+<div class="application-list">${content}</div>
+<aside class="coverage-note" aria-label="Important connection information"><p>Pending ownership proofs and previously revoked connections are not available in the current connection records, so they may not appear here.</p><p>Application links do not indicate active sign-in sessions or Commerce entitlements.</p></aside>
+<a class="back-link" href="/account">&larr; Back to My HAPI ID</a></section></main><footer>Secured by HAPI ID</footer></body></html>`;
+	return {
+		html,
+		csp: `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+	};
+}
 
 export async function registerMemberPortal(app: FastifyInstance, dependencies: PortalDependencies): Promise<void> {
 		const authenticate = async (request: FastifyRequest, reply: FastifyReply, securityPage = false) => {
@@ -159,13 +186,45 @@ export async function registerMemberPortal(app: FastifyInstance, dependencies: P
 				const email = subject.emailVerified === true && subject.email ? subject.email : undefined;
 				const manage = featureFlags.isSecurityCenterEnabled() ? `<a class="primary" href="/account/security">View security ${icons.arrow}</a>`
 						: featureFlags.isAccountLinkingApiEnabled() ? `<a class="primary" href="/account/sign-in-methods">Manage sign-in &amp; security ${icons.arrow}</a>` : '';
+				const connectedApplications = featureFlags.isConnectedApplicationsEnabled()
+						? '<a class="primary" href="/account/connected-apps">View connected applications</a>'
+						: "";
 				const nonce = randomBytes(16).toString("base64");
 				const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>My HAPI ID</title><style nonce="${nonce}">${style}</style></head>
 <body><header><div class="top"><a class="brand" href="/account">HAPI ID</a><span class="tag">Member account</span></div></header>
 <main><div class="intro"><div><span class="eyebrow">Your identity, yours</span><h1>My HAPI ID</h1><p class="tagline">One identity. Every HAPI experience.</p>${manage}</div><div class="member">${name ? `<p class="greeting">Welcome, ${escapeHtml(name)}</p>` : ""}${email ? `<p class="verified"><span class="verified-label">${icons.verified} Verified email</span>${escapeHtml(email)}</p>` : ""}</div></div>
 <div class="layout"><section aria-labelledby="security"><div class="section-head"><div><span class="eyebrow">Your account</span><h2 id="security">Sign-in &amp; security</h2><p>Your connected sign-in methods.</p></div></div><div class="methods">${rows.map(row => `<div class="method"><span class="method-icon ${row.label.toLowerCase()}">${icons[row.label as "Email" | "Google" | "Apple" | "Passkeys"]}</span><strong>${row.label}</strong><span class="state${row.connected ? " connected" : ""}">${row.status}</span></div>`).join("")}</div></section>
-<div class="side"><section aria-labelledby="details"><div class="section-head"><div><span class="eyebrow">Account details</span><h2 id="details">Profile</h2></div></div><div class="detail" id="profile"><h3>Display name</h3><p>${name ? escapeHtml(name) : "No display name available."}</p></div></section><section aria-labelledby="apps"><div class="section-head"><div><span class="eyebrow">Connections</span><h2 id="apps">Connected applications</h2></div></div><div class="ecosystem"><h3>Your HAPI ecosystem</h3><p>Application connections are not available to view yet.</p></div></section></div></div></main><footer>Secured by HAPI ID</footer></body></html>`;
+<div class="side"><section aria-labelledby="details"><div class="section-head"><div><span class="eyebrow">Account details</span><h2 id="details">Profile</h2></div></div><div class="detail" id="profile"><h3>Display name</h3><p>${name ? escapeHtml(name) : "No display name available."}</p></div></section><section aria-labelledby="apps"><div class="section-head"><div><span class="eyebrow">Connections</span><h2 id="apps">Connected applications</h2></div></div><div class="ecosystem"><h3>Your HAPI ecosystem</h3><p>${connectedApplications ? "Review completed application links for your HAPI ID." : "Application connections are not available to view yet."}</p>${connectedApplications}</div></section></div></div></main><footer>Secured by HAPI ID</footer></body></html>`;
 				return reply.header("Content-Security-Policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
 						.type("text/html; charset=utf-8").send(html);
+		});
+
+		const connectedApplicationsEnabled = () => featureFlags.isConnectedApplicationsEnabled();
+		const connectedApplicationsRepository = () => dependencies.applications ?? new PostgresConnectedApplicationsRepository();
+
+		app.get("/account/connected-apps", async (request, reply) => {
+				if (!connectedApplicationsEnabled()) return reply.code(404).send({ error: "not_found" });
+				const context = await authenticate(request, reply);
+				if (!context) return reply;
+				const applications = await connectedApplicationsRepository().listByIdentitySubject(context.subject.id);
+				const page = renderConnectedApplicationsPage(applications);
+				return reply.header("Content-Security-Policy", page.csp)
+						.type("text/html; charset=utf-8").send(page.html);
+		});
+
+		app.get("/account/connected-apps/data", async (request, reply) => {
+				if (!connectedApplicationsEnabled()) return reply.code(404).send({ error: "not_found" });
+				const context = await authenticate(request, reply);
+				if (!context) return reply;
+				const applications = await connectedApplicationsRepository().listByIdentitySubject(context.subject.id);
+				return {
+						applications,
+						completeness: {
+								enumeratedStatuses: ["verified", "suspended"],
+								registeredApplications: "not_member_connections",
+								pendingProofs: "not_enumerated",
+								revokedConnections: "not_retained"
+						}
+				};
 		});
 }

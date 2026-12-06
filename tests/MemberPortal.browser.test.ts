@@ -10,7 +10,7 @@ import { HapiSessionService, HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../sr
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import { registerMemberPortal } from "../src/routes/memberPortal.js";
 
-const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
+const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_CONNECTED_APPLICATIONS_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
 const original = Object.fromEntries(flags.map(flag => [flag, process.env[flag]]));
 afterEach(() => {
 		for (const flag of flags) {
@@ -23,6 +23,7 @@ afterEach(() => {
 it("renders accessible member states on mobile, tablet and desktop", async () => {
 		for (const flag of flags) delete process.env[flag];
 		for (const flag of flags.slice(0, 3)) process.env[flag] = "true";
+		process.env.HAPI_CONNECTED_APPLICATIONS_ENABLED = "true";
 		configuration.reload();
 		const now = new Date().toISOString();
 		const sessions = new HapiSessionService(new InMemoryHapiSessionRepository());
@@ -35,7 +36,13 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						{ id: "email", identitySubjectId: id, methodType: "HAPI_EMAIL", status: "verified", createdAt: now, updatedAt: now },
 						{ id: "google", identitySubjectId: id, methodType: "GOOGLE", status: "linked", createdAt: now, updatedAt: now }
 				],
-				passkeys: async () => 1
+				passkeys: async () => 1,
+				applications: {
+						listByIdentitySubject: async () => [
+								{ name: "Elite+", status: "verified", connectedAt: now },
+								{ name: "HAPI Companion", status: "suspended", connectedAt: now }
+						]
+				}
 		});
 		const address = await app.listen({ host: "127.0.0.1", port: 0 });
 		const browser = await chromium.launch({ headless: true });
@@ -53,6 +60,7 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.locator("h1").innerText()).toBe("My HAPI ID");
 						expect(await page.locator(".greeting").innerText()).toBe("Welcome, Alex Morgan");
 						expect(await page.locator(".verified").innerText()).toContain("alex@example.test");
+						expect(await page.locator('a[href="/account/connected-apps"]').count()).toBe(1);
 						expect(await page.locator(".method").filter({ hasText: "Google" }).innerText()).toContain("Connected · Currently unavailable");
 						expect(await page.locator(".method").filter({ hasText: "Apple" }).innerText()).toContain("Not connected · Currently unavailable");
 						expect(await page.locator(".method").filter({ hasText: "Passkeys" }).innerText()).toContain("Connected · Currently unavailable");
@@ -60,7 +68,7 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 						expect(await page.locator(".state, .greeting, .verified, .primary").evaluateAll(elements => elements.every(element =>
 								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
-						expect(await page.locator(".primary").evaluate(element => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+						expect(await page.locator(".primary").first().evaluate(element => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
 						expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior)).toBe("auto");
 						const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
 						expect(results.violations).toEqual([]);
@@ -87,6 +95,28 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 						expect(await page.locator(".greeting, .verified").evaluateAll(elements => elements.every(element =>
 								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
+						await context.close();
+				}
+				for (const width of [390, 1440]) {
+						const context = await browser.newContext({ viewport: { width, height: width === 1440 ? 900 : 844 }, reducedMotion: "reduce" });
+						const page = await context.newPage();
+						await page.setExtraHTTPHeaders({ cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}` });
+						const response = await page.goto(`${address}/account/connected-apps`);
+						expect(response?.status()).toBe(200);
+						expect(await page.title()).toBe("Connected applications | My HAPI ID");
+						expect(await page.locator("h1").innerText()).toBe("Connected applications");
+						expect(await page.locator(".application-card").count()).toBe(2);
+						expect(await page.locator(".application-status").allInnerTexts()).toEqual(["Verified", "Suspended"]);
+						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+						const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+						expect(results.violations).toEqual([]);
+						await page.evaluate(() => {
+								const banner = document.createElement("div");
+								banner.textContent = "SYNTHETIC DATA - UI PREVIEW";
+								banner.setAttribute("style", "position:fixed;z-index:10;top:8px;right:8px;background:#fff3d4;color:#593c08;padding:8px 12px;font:700 12px system-ui;border:1px solid #d5bd79");
+								document.body.append(banner);
+						});
+						await page.screenshot({ path: join(directory, `connected-apps-${width}.png`), fullPage: true });
 						await context.close();
 				}
 		} finally {

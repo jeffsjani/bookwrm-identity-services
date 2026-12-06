@@ -1,12 +1,13 @@
 import Fastify from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
+import type { ConnectedApplication } from "../src/identity/ConnectedApplicationsRepository.js";
 import { HapiSessionService, HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import type { IdentitySubject } from "../src/models/IdentitySubject.js";
 import { registerMemberPortal } from "../src/routes/memberPortal.js";
 
-const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
+const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_CONNECTED_APPLICATIONS_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
 const original = Object.fromEntries(flags.map(flag => [flag, process.env[flag]]));
 afterEach(() => {
 		for (const flag of flags) {
@@ -158,6 +159,8 @@ describe("My HAPI ID", () => {
 				const established = await sessions.establishSession({ identitySubjectId: subject.id, authenticationMethod: "HAPI_EMAIL" });
 				const headers = { cookie: `${HAPI_SESSION_COOKIE}=${established.sessionToken}` };
 				expect((await app.inject({ url: "/account", headers })).statusCode).toBe(404);
+				expect((await app.inject({ url: "/account/connected-apps", headers })).statusCode).toBe(404);
+				expect((await app.inject({ url: "/account/connected-apps/data", headers })).statusCode).toBe(404);
 				process.env.HAPI_MEMBER_PORTAL_ENABLED = "true";
 				process.env.HAPI_PERSISTENT_SESSIONS_ENABLED = "true";
 				configuration.reload();
@@ -227,6 +230,82 @@ describe("My HAPI ID", () => {
 				expect(enabled.body).toContain('<strong>Passkeys</strong><span class="state connected">Connected</span>');
 				await sessions.logout(established.sessionToken);
 				expect((await app.inject({ url: "/account", headers })).statusCode).toBe(401);
+				await app.close();
+		});
+
+		it("lists only the authenticated member's recorded applications and reports incomplete lifecycle coverage", async () => {
+				for (const flag of flags) delete process.env[flag];
+				process.env.HAPI_MEMBER_PORTAL_ENABLED = "true";
+				process.env.HAPI_PERSISTENT_SESSIONS_ENABLED = "true";
+				process.env.HAPI_CONNECTED_APPLICATIONS_ENABLED = "true";
+				configuration.reload();
+				const sessions = new HapiSessionService(new InMemoryHapiSessionRepository());
+				const now = "2026-12-01T10:00:00.000Z";
+				const members: IdentitySubject[] = ["member-one", "member-two"].map(id => ({
+						id, oidcSubject: `opaque-${id}`, primaryProvider: "HAPI_EMAIL",
+						primaryProviderSubject: `${id}@example.test`, email: `${id}@example.test`,
+						emailVerified: true, status: "ACTIVE", createdAt: now, updatedAt: now
+				}));
+				const records: Record<string, ConnectedApplication[]> = {
+						"member-one": [
+								{ name: "<Elite+>", status: "verified", connectedAt: now },
+								{ name: "Companion", status: "suspended", connectedAt: now }
+						],
+						"member-two": [{ name: "Other Member App", status: "verified", connectedAt: now }]
+				};
+				const requested: string[] = [];
+				const app = Fastify();
+				await registerMemberPortal(app, {
+						sessions: () => sessions,
+						subject: async id => members.find(member => member.id === id),
+						methods: async () => [],
+						passkeys: async () => 0,
+						applications: {
+								listByIdentitySubject: async id => {
+										requested.push(id);
+										return records[id] ?? [];
+								}
+						}
+				});
+				const first = await sessions.establishSession({ identitySubjectId: "member-one", authenticationMethod: "HAPI_EMAIL" });
+				const headers = { cookie: `${HAPI_SESSION_COOKIE}=${first.sessionToken}` };
+
+				expect((await app.inject({ url: "/account/connected-apps/data" })).statusCode).toBe(401);
+				expect((await app.inject({ url: "/account/connected-apps" })).statusCode).toBe(401);
+				const data = await app.inject({
+						url: "/account/connected-apps/data?identitySubjectId=member-two",
+						headers
+				});
+				expect(data.statusCode).toBe(200);
+				expect(data.json()).toEqual({
+						applications: [
+								{ name: "<Elite+>", status: "verified", connectedAt: now },
+								{ name: "Companion", status: "suspended", connectedAt: now }
+						],
+						completeness: {
+								enumeratedStatuses: ["verified", "suspended"],
+								registeredApplications: "not_member_connections",
+								pendingProofs: "not_enumerated",
+								revokedConnections: "not_retained"
+						}
+				});
+				expect(data.body).not.toContain("Other Member App");
+				expect(data.body).not.toContain("externalAccountId");
+				expect(data.body).not.toContain(first.sessionToken);
+				expect(data.body).not.toContain(first.csrfToken);
+				expect(data.headers["cache-control"]).toBe("no-store");
+
+				const page = await app.inject({ url: "/account/connected-apps", headers });
+				expect(page.statusCode).toBe(200);
+				expect(page.body).toContain("&lt;Elite+&gt;");
+				expect(page.body).toContain(">Verified</span>");
+				expect(page.body).toContain(">Suspended</span>");
+				expect(page.body).toContain("Pending ownership proofs");
+				expect(page.body).toContain("Commerce entitlements");
+				expect(page.body).not.toContain("Other Member App");
+				expect(page.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+				expect(page.headers["cache-control"]).toBe("no-store");
+				expect(requested).toEqual(["member-one", "member-one"]);
 				await app.close();
 		});
 });
