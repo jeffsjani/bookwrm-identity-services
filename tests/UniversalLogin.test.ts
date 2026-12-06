@@ -460,15 +460,178 @@ describe("Staging browser console", () => {
 describe("H6 Universal Login", () => {
 	afterEach(() => { delete process.env.HAPI_MAGICAL_LOGIN_UI_ENABLED; setFlag(undefined); vi.restoreAllMocks(); });
 
-	it.each([{ prompt: "login" }, { max_age: "0" }, { max_age: "600" }])("fails closed for unsupported fresh authentication requests: %s", async parameters => {
+	it.each([false, true].flatMap(ui => [{ prompt: "login" }, { max_age: "0" }, { max_age: "600" }].map(parameters => ({ ui, parameters }))))("rejects unsupported freshness without reusing a session: %s", async ({ ui, parameters }) => {
+		vi.stubEnv("HAPI_MAGICAL_LOGIN_UI_ENABLED", String(ui));
+		vi.stubEnv("HAPI_PERSISTENT_SESSIONS_ENABLED", "true");
 		setFlag(true);
 		const f = await emailFixture();
 		try {
-			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-verifier", parameters)}` });
-			expect(response.statusCode).toBe(400);
-			expect(response.json()).toMatchObject({ error: "invalid_request" });
+			const sessions = f.oidc.getSessionService();
+			const established = await sessions.establishSession({ identitySubjectId: f.subject.id, authenticationMethod: "HAPI_EMAIL" });
+			const resolve = vi.spyOn(sessions, "resolveSession");
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-verifier", parameters)}`,
+				headers: { cookie: `__Host-hapi_sid=${established.sessionToken}` } });
+			expect(response.statusCode).toBe(302);
+			const target = new URL(response.headers.location as string);
+			expect(`${target.origin}${target.pathname}`).toBe(REDIRECT);
+			expect(target.searchParams.get("error")).toBe("login_required");
+			expect(target.searchParams.get("state")).toBe("ul-state-Ω+/=&");
+			expect(target.searchParams.has("code")).toBe(false);
 			expect(cookieFrom(response)).toBeUndefined();
+			expect(response.headers["set-cookie"]).toBeUndefined();
+			expect(resolve).not.toHaveBeenCalled();
+			expect(f.delivery.messages).toHaveLength(0);
 			expect(await f.subjects.list()).toHaveLength(1);
+		} finally { f.lookup.mockRestore(); await f.app.close(); vi.unstubAllEnvs(); configuration.reload(); }
+	});
+
+	it.each([false, true])("uses validated authorization response modes with UI=%s", async ui => {
+		vi.stubEnv("HAPI_MAGICAL_LOGIN_UI_ENABLED", String(ui));
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			for (const mode of ["query", "fragment", "form_post"]) {
+				const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-mode", { prompt: "login", response_mode: mode })}` });
+				expect(response.headers["set-cookie"]).toBeUndefined();
+				if (mode === "form_post") {
+					expect(response.statusCode).toBe(200);
+					const dom = new JSDOM(response.body);
+					try {
+						const form = dom.window.document.querySelector("form")!;
+						expect(form.method).toBe("post");
+						expect(form.action).toBe(REDIRECT);
+						expect(form.querySelector<HTMLInputElement>('input[name="error"]')?.value).toBe("login_required");
+						expect(form.querySelector<HTMLInputElement>('input[name="state"]')?.value).toBe("ul-state-Ω+/=&");
+						expect(form.querySelector('input[name="code"]')).toBeNull();
+						expect(response.headers["content-security-policy"]).toContain("form-action https://rp.example");
+					} finally { dom.window.close(); }
+				} else {
+					expect(response.statusCode).toBe(302);
+					const target = new URL(response.headers.location as string);
+					const params = mode === "fragment" ? new URLSearchParams(target.hash.slice(1)) : target.searchParams;
+					expect(params.get("error")).toBe("login_required");
+					expect(params.get("state")).toBe("ul-state-Ω+/=&");
+					expect(params.has("code")).toBe(false);
+				}
+			}
+			const noState = new URLSearchParams(authorizeQuery("fresh-no-state", { prompt: "login" }));
+			noState.delete("state");
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${noState}` });
+			expect(new URL(response.headers.location as string).searchParams.has("state")).toBe(false);
+		} finally { f.lookup.mockRestore(); await f.app.close(); vi.unstubAllEnvs(); configuration.reload(); }
+	});
+
+	it("posts the freshness error only to the validated callback under its CSP", async () => {
+		setFlag(true);
+		const f = await emailFixture();
+		const browser = await chromium.launch({ headless: true });
+		try {
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-form-browser", { prompt: "login", response_mode: "form_post", state: 'synthetic-<state>"&' })}` });
+			expect(response.statusCode).toBe(200);
+			const page = await browser.newPage();
+			const entry = "https://synthetic-issuer.example/authorize";
+			let posted: string | null = null;
+			await page.route("**/*", async route => {
+				if (route.request().url() === entry) {
+					await route.fulfill({ status: 200, contentType: "text/html", body: response.body,
+						headers: { "content-security-policy": String(response.headers["content-security-policy"]) } });
+				} else if (route.request().url() === REDIRECT && route.request().method() === "POST") {
+					posted = route.request().postData();
+					await route.fulfill({ status: 200, contentType: "text/html", body: "Synthetic callback" });
+				} else await route.abort();
+			});
+			await Promise.all([page.waitForURL(REDIRECT), page.goto(entry)]);
+			const params = new URLSearchParams(posted!);
+			expect(params.get("error")).toBe("login_required");
+			expect(params.get("state")).toBe('synthetic-<state>"&');
+			expect(params.has("code")).toBe(false);
+			await page.close();
+		} finally { await browser.close(); f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it.each(["eliteplus-sso-sandbox", "eliteplus-enrollment"])("handles synthetic %s client callbacks without contacting the application", async clientId => {
+		setFlag(true);
+		const redirectUri = `https://synthetic-rp.example/${clientId}/callback`;
+		const f = await emailFixture({ clientId, redirectUri });
+		try {
+			const application = await f.h1.applications.findById(f.applicationId);
+			await f.h1.applications.upsert({ ...application!, allowedAuthenticationMethods: ["HAPI_EMAIL"] });
+			for (const ui of [false, true]) {
+				vi.stubEnv("HAPI_MAGICAL_LOGIN_UI_ENABLED", String(ui));
+				configuration.reload();
+				const ordinary = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("integration-normal", { client_id: clientId, redirect_uri: redirectUri })}` });
+				expect(ordinary.statusCode).toBe(302);
+				expect(ordinary.headers.location).toBe("/login");
+				for (const parameters of [{ prompt: "login" }, { max_age: "0" }, { max_age: "600" }]) {
+					const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("integration-verifier", { client_id: clientId, redirect_uri: redirectUri, ...parameters })}` });
+					expect(response.statusCode).toBe(302);
+					const target = new URL(response.headers.location as string);
+					expect(`${target.origin}${target.pathname}`).toBe(redirectUri);
+					expect(target.searchParams.get("error")).toBe("login_required");
+					expect(target.searchParams.get("state")).toBe("ul-state-Ω+/=&");
+				}
+			}
+		} finally { f.lookup.mockRestore(); await f.app.close(); vi.unstubAllEnvs(); configuration.reload(); }
+	});
+
+	it("does not log callback URLs or sensitive authorization parameters", async () => {
+		setFlag(true);
+		const f = await emailFixture({ console: true });
+		try {
+			const state = "sensitive-preview-state-983";
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-private-verifier", { prompt: "login", state })}` });
+			expect(response.statusCode).toBe(302);
+			const logs = f.logs.join("");
+			expect(logs).not.toContain(state);
+			expect(logs).not.toContain(REDIRECT);
+			expect(logs).not.toContain("fresh-private-verifier");
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it.each([false, true])("never redirects unsafe or malformed freshness requests with UI=%s", async ui => {
+		vi.stubEnv("HAPI_MAGICAL_LOGIN_UI_ENABLED", String(ui));
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			const tests = [
+				{ client_id: "unknown-client" }, { redirect_uri: "https://untrusted.example/callback" },
+				{ redirect_uri: "" }, { response_type: "token" }, { scope: "openid unauthorized" }, { scope: "email" },
+				{ code_challenge: "bad" }, { code_challenge_method: "plain" }, { nonce: "" },
+				{ max_age: "-1" }, { max_age: "abc" }, { max_age: "9007199254740992" },
+				{ prompt: "none login" }, { prompt: "login login" }, { prompt: "unexpected" }, { prompt: "" },
+				{ state: "unsafe\r\nstate" }, { response_mode: "unsupported" }
+			];
+			for (const overrides of tests) {
+				const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-invalid", { prompt: "login", ...overrides })}` });
+				expect(response.statusCode, response.body).toBe(400);
+				expect(response.headers.location).toBeUndefined();
+				expect(response.headers["set-cookie"]).toBeUndefined();
+			}
+			for (const key of ["client_id", "redirect_uri", "state", "nonce", "code_challenge", "prompt", "max_age", "response_mode"]) {
+				const query = new URLSearchParams(authorizeQuery("fresh-duplicate", { prompt: "login", max_age: "0", response_mode: "query" }));
+				query.append(key, query.get(key)!);
+				const response = await f.app.inject({ method: "GET", url: `/authorize?${query}` });
+				expect(response.statusCode, key).toBe(400);
+				expect(response.headers.location, key).toBeUndefined();
+			}
+			const client = await f.h1.clients.findByClientId(CLIENT_ID);
+			await f.h1.clients.upsert({ ...client!, status: "suspended" });
+			const suspended = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("fresh-suspended", { prompt: "login" })}` });
+			expect(suspended.statusCode).toBe(400);
+			expect(suspended.json().error).toBe("invalid_client");
+			expect(suspended.headers.location).toBeUndefined();
+		} finally { f.lookup.mockRestore(); await f.app.close(); vi.unstubAllEnvs(); configuration.reload(); }
+	});
+
+	it("does not redirect to an unsafe registered URI", async () => {
+		setFlag(true);
+		const unsafe = "javascript:alert(1)";
+		const f = await emailFixture({ redirectUri: unsafe });
+		try {
+			const response = await f.app.inject({ method: "GET", url: `/authorize?${authorizeQuery("unsafe-verifier", { prompt: "login", redirect_uri: unsafe })}` });
+			expect(response.statusCode).toBe(400);
+			expect(response.headers.location).toBeUndefined();
+			expect(response.headers["set-cookie"]).toBeUndefined();
 		} finally { f.lookup.mockRestore(); await f.app.close(); }
 	});
 

@@ -61,6 +61,19 @@ it("renders accessible synthetic login journeys across mobile and desktop", asyn
 			await page.locator("summary").click();
 			expect(await page.locator('form[action="/login/federated/apple"]').isVisible()).toBe(true);
 			await page.goto(`${address}/first`);
+			let managementPurpose: string | undefined;
+			await page.route(`${address}/login/passkey/auth/options`, async route => {
+				managementPurpose = route.request().postDataJSON().purpose;
+				await route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"synthetic_unavailable"}' });
+			});
+			const manage = page.getByRole("button", { name: "Manage your passkeys" });
+			expect(await manage.isVisible()).toBe(true);
+			expect((await manage.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+			await manage.click();
+			await page.locator("#passkey-login-status").waitFor({ state: "visible" });
+			expect(managementPurpose).toBe("manage");
+			expect(await manage.isEnabled()).toBe(true);
+			await page.goto(`${address}/first`);
 			await page.keyboard.press("Tab");
 			expect(await page.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle)).not.toBe("none");
 			expect(await page.evaluate(() => getComputedStyle(document.activeElement!).transitionDuration)).toBe("0s");

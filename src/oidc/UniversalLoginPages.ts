@@ -74,9 +74,9 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 	manage.addEventListener("click", () => authenticate("manage"));
 })();`;
 		const passkey = `<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="${premium ? "method-button" : "secondary"}">${premium ? HAPI_ICONS.Passkeys : ""}Continue with Passkey</button>
-<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button></form><p id="passkey-login-status" role="status" aria-live="polite"></p>`;
+${premium ? "" : '<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button>'}</form><p id="passkey-login-status" role="status" aria-live="polite"></p>`;
 		if (premium) {
-			const choices = `${apple}${google}${passkey}${email}${face}`;
+			const choices = `${apple}${google}${passkey}${email}${face}<button id="passkey-manage-button" type="button" class="passkey-manage">Manage your passkeys</button>`;
 			return renderHapiPage({ title: "Sign in | HAPI ID", heading: "Welcome to HAPI ID", universal: true, brand,
 				body: `${alert(input.error)}<p>One identity. Every HAPI experience.</p>${continueAs}${continueAs ? `<details><summary>Use another account</summary>${choices}</details>` : choices}${manage}`,
 				script, connectSelf: true });

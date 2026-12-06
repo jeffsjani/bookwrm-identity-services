@@ -21,6 +21,7 @@ import { isStagingConsoleInternalRequest } from "./StagingConsoleInternal.js";
 import { configuration } from "../config/ConfigurationService.js";
 import { DEFAULT_OIDC_ISSUER, recordIssuerAccepted, resolveConfiguredIssuer } from "../config/IssuerPolicy.js";
 import { featureFlags } from "../config/FeatureFlagService.js";
+import { escapeHtml } from "../presentation/HapiPagePresentation.js";
 import { secretProvider } from "../config/SecretProvider.js";
 import { identityCache } from "../cache/IdentityCache.js";
 import { identityRegistry } from "../identity/IdentityRegistry.js";
@@ -160,6 +161,7 @@ type AuthorizationQuery = {
 		idp_hint?: string;
 		prompt?: string | string[];
 		max_age?: string | string[];
+		response_mode?: string;
 };
 
 const emailAuthorizationSchema = z.object({
@@ -422,6 +424,9 @@ export class OIDCService {
 								query = parsed.data;
 						} else {
 								query = request.query as AuthorizationQuery;
+								if (Object.values(query).some(value => typeof value !== "string")) {
+										return reply.code(400).send({ error: "invalid_request" });
+								}
 						}
 						const startedAt = Date.now();
 						let error = "";
@@ -449,13 +454,6 @@ export class OIDCService {
 										error = "client_id is required";
 										return { error: "invalid_request", error_description: "client_id is required" };
 								}
-								if (request.method === "GET" && this.isUniversalLoginEnabled() &&
-										(query.max_age !== undefined || (query.prompt !== undefined &&
-												(typeof query.prompt !== "string" || query.prompt.split(/\s+/).includes("login"))))) {
-										return reply.code(400).send({ error: "invalid_request",
-												error_description: "Fresh-authentication requests are not supported." });
-								}
-
 								if (!redirectUri) {
 										reply.code(400);
 										error = "redirect_uri is required";
@@ -486,12 +484,12 @@ export class OIDCService {
 								const allowedRedirectUris = this.extractRedirectUris(client);
 								// TEMPORARY RELEASE PATCH 6.5 - REMOVE AFTER PRODUCTION CERTIFICATION
 								app.log.info(
-										{ clientId, requestedRedirectUri: redirectUri, registeredRedirectUris: allowedRedirectUris },
+										{ clientId, registeredRedirectCount: allowedRedirectUris.length },
 										"OIDC Redirect Validation"
 								);
 								if (allowedRedirectUris.length === 0 || !allowedRedirectUris.includes(redirectUri)) {
 										app.log.warn(
-												{ clientId, requestedRedirectUri: redirectUri },
+												{ clientId },
 												"OIDC_REDIRECT_URI_MISMATCH"
 										);
 										reply.code(400);
@@ -553,6 +551,43 @@ export class OIDCService {
 										error = "nonce is required";
 										return { error: "invalid_request", error_description: "nonce is required" };
 								}
+								const prompts = typeof query.prompt === "string" ? query.prompt.trim().split(/\s+/) : [];
+								if (request.method === "GET" && this.isUniversalLoginEnabled() &&
+										((query.max_age !== undefined && (typeof query.max_age !== "string" || !/^\d+$/.test(query.max_age) ||
+												!Number.isSafeInteger(Number(query.max_age)))) ||
+												prompts.some(value => !["none", "login", "consent", "select_account"].includes(value)) ||
+												new Set(prompts).size !== prompts.length || (prompts.includes("none") && prompts.length > 1))) {
+										return reply.code(400).send({ error: "invalid_request" });
+								}
+								if (request.method === "GET" && this.isUniversalLoginEnabled() &&
+										(query.max_age !== undefined || prompts.includes("login"))) {
+										if (!requestedScopes.includes("openid") || (codeChallenge && !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge))) {
+												return reply.code(400).send({ error: "invalid_request" });
+										}
+										let target: URL;
+										try { target = new URL(redirectUri); } catch { return reply.code(400).send({ error: "invalid_request" }); }
+										const mode = query.response_mode ?? "query";
+										if (target.hash || target.username || target.password || ["javascript:", "data:", "file:", "blob:", "about:", "vbscript:"].includes(target.protocol) ||
+												(typeof query.state === "string" && /[\x00-\x1f\x7f]/.test(query.state)) ||
+												!["query", "fragment", "form_post"].includes(mode)) {
+												return reply.code(400).send({ error: "invalid_request" });
+										}
+										error = "fresh_authentication_unsupported";
+										reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+										if (mode === "form_post") {
+												if (target.protocol !== "https:" && target.protocol !== "http:") return reply.code(400).send({ error: "invalid_request" });
+												const nonce = randomBytes(16).toString("base64");
+												const state = query.state !== undefined ? `<input type="hidden" name="state" value="${escapeHtml(query.state)}">` : "";
+												const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Returning to application</title></head><body><form method="post" action="${escapeHtml(target.toString())}"><input type="hidden" name="error" value="login_required">${state}<button type="submit">Continue</button></form><script nonce="${nonce}">document.forms[0].submit();</script></body></html>`;
+												return reply.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; form-action ${target.origin}; base-uri 'none'; frame-ancestors 'none'`)
+														.header("X-Frame-Options", "DENY").type("text/html; charset=utf-8").send(html);
+										}
+										const parameters = mode === "fragment" ? new URLSearchParams() : target.searchParams;
+										parameters.set("error", "login_required");
+										if (query.state !== undefined) parameters.set("state", query.state);
+										if (mode === "fragment") target.hash = parameters.toString();
+										return reply.redirect(target.toString(), 302);
+								}
 
 								const pendingContext: PendingAuthorizationContext = {
 										clientId,
@@ -596,7 +631,7 @@ export class OIDCService {
 										clientId: clientId ?? "",
 										flow: "authorize",
 										latency: Date.now() - startedAt,
-										success: this.replySucceeded(reply),
+										success: this.replySucceeded(reply) && !error,
 										error,
 										user: userId,
 										pkce: codeChallengeMethod ?? "missing",
