@@ -16,6 +16,7 @@ import { registerHapiIdentityBridgeRoutes } from "./routes/hapiIdentityBridge.js
 import { registerPrivateIDEnrollmentRoutes } from "./routes/privateidEnrollment.js";
 import { registerIdentityAccountLinkRoutes } from "./routes/identityAccountLink.js";
 import { registerAccountAuthenticationMethodRoutes } from "./routes/accountAuthenticationMethods.js";
+import { registerMemberPortal } from "./routes/memberPortal.js";
 import { registerAuthenticatorStatusRoutes } from "./routes/authenticatorStatus.js";
 import { ensureIdentitySchema } from "./identity/infrastructure/PostgresInfrastructure.js";
 import { ensureBookwrmApplicationSeed } from "./adapters/base44/Base44ApplicationSeed.js";
@@ -139,6 +140,7 @@ const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(ap
 		}
 });
 oidcService.configureFederatedLinkCallback(federatedLinkCallback);
+await registerMemberPortal(app, { sessions: () => oidcService.getSessionService() });
 await registerAuthenticatorStatusRoutes(app);
 emailAuthentication = await configureEmailVerification(app);
 const registration = await configureRegistration(app);
