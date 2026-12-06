@@ -3,14 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import Fastify from "fastify";
-import { chromium } from "playwright";
+import { chromium, type Page } from "playwright";
 import { afterEach, expect, it } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
+import type { ConnectedApplicationsPage } from "../src/identity/ConnectedApplicationsRepository.js";
 import { HapiSessionService, HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import { registerMemberPortal } from "../src/routes/memberPortal.js";
 
-const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
+const flags = ["HAPI_MEMBER_PORTAL_ENABLED", "HAPI_PERSISTENT_SESSIONS_ENABLED", "HAPI_ACCOUNT_LINKING_API_ENABLED", "HAPI_CONNECTED_APPLICATIONS_ENABLED", "HAPI_GOOGLE_FEDERATION_ENABLED", "HAPI_APPLE_FEDERATION_ENABLED", "HAPI_PASSKEY_AUTHENTICATION_ENABLED", "HAPI_SECURITY_CENTER_ENABLED"];
 const original = Object.fromEntries(flags.map(flag => [flag, process.env[flag]]));
 afterEach(() => {
 		for (const flag of flags) {
@@ -23,11 +24,21 @@ afterEach(() => {
 it("renders accessible member states on mobile, tablet and desktop", async () => {
 		for (const flag of flags) delete process.env[flag];
 		for (const flag of flags.slice(0, 3)) process.env[flag] = "true";
+		process.env.HAPI_CONNECTED_APPLICATIONS_ENABLED = "true";
 		configuration.reload();
 		const now = new Date().toISOString();
+		const directory = join(tmpdir(), "my-hapi-id-preview");
+		mkdirSync(directory, { recursive: true });
 		const sessions = new HapiSessionService(new InMemoryHapiSessionRepository());
 		const session = await sessions.establishSession({ identitySubjectId: "preview-member", authenticationMethod: "HAPI_EMAIL" });
 		const app = Fastify();
+		let applicationState: ConnectedApplicationsPage = {
+				applications: [
+						{ name: "Elite+", status: "verified", connectedAt: now },
+						{ name: "HAPI Companion", status: "suspended", connectedAt: now }
+				],
+				hasMore: false
+		};
 		await registerMemberPortal(app, {
 				sessions: () => sessions,
 				subject: async () => ({ id: "preview-member", oidcSubject: "preview", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "alex@example.test", email: "alex@example.test", emailVerified: true, displayName: "Alex Morgan", status: "ACTIVE", createdAt: now, updatedAt: now }),
@@ -35,13 +46,14 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						{ id: "email", identitySubjectId: id, methodType: "HAPI_EMAIL", status: "verified", createdAt: now, updatedAt: now },
 						{ id: "google", identitySubjectId: id, methodType: "GOOGLE", status: "linked", createdAt: now, updatedAt: now }
 				],
-				passkeys: async () => 1
+				passkeys: async () => 1,
+				applications: {
+						listByIdentitySubject: async () => applicationState
+				}
 		});
 		const address = await app.listen({ host: "127.0.0.1", port: 0 });
 		const browser = await chromium.launch({ headless: true });
 		try {
-				const directory = join(tmpdir(), "my-hapi-id-preview");
-				mkdirSync(directory, { recursive: true });
 				for (const width of [320, 375, 390, 430, 768, 1440]) {
 						const context = await browser.newContext({ viewport: { width, height: width === 1440 ? 900 : 844 }, reducedMotion: "reduce" });
 						const page = await context.newPage();
@@ -53,6 +65,7 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.locator("h1").innerText()).toBe("My HAPI ID");
 						expect(await page.locator(".greeting").innerText()).toBe("Welcome, Alex Morgan");
 						expect(await page.locator(".verified").innerText()).toContain("alex@example.test");
+						expect(await page.locator('a[href="/account/connected-apps"]').count()).toBe(1);
 						expect(await page.locator(".method").filter({ hasText: "Google" }).innerText()).toContain("Connected · Currently unavailable");
 						expect(await page.locator(".method").filter({ hasText: "Apple" }).innerText()).toContain("Not connected · Currently unavailable");
 						expect(await page.locator(".method").filter({ hasText: "Passkeys" }).innerText()).toContain("Connected · Currently unavailable");
@@ -60,7 +73,7 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 						expect(await page.locator(".state, .greeting, .verified, .primary").evaluateAll(elements => elements.every(element =>
 								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
-						expect(await page.locator(".primary").evaluate(element => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+						expect(await page.locator(".primary").first().evaluate(element => element.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
 						expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior)).toBe("auto");
 						const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
 						expect(results.violations).toEqual([]);
@@ -89,11 +102,68 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 								element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1))).toBe(true);
 						await context.close();
 				}
+				for (const width of [320, 390, 1440]) {
+						const context = await browser.newContext({ viewport: { width, height: width === 1440 ? 900 : 844 }, reducedMotion: "reduce" });
+						const page = await context.newPage();
+						await page.setExtraHTTPHeaders({ cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}` });
+						const response = await page.goto(`${address}/account/connected-apps`);
+						expect(response?.status()).toBe(200);
+						expect(await page.title()).toBe("Connected applications | My HAPI ID");
+						expect(await page.locator("h1").innerText()).toBe("Connected applications");
+						expect(await page.locator(".application-card").count()).toBe(2);
+						expect(await page.locator(".application-status").allInnerTexts()).toEqual(["Verified", "Suspended"]);
+						expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+						const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+						expect(results.violations).toEqual([]);
+						await addSyntheticBanner(page);
+						const screenshotName = width === 1440 ? "connected-apps-desktop.png" : `connected-apps-mobile-${width}.png`;
+						await page.screenshot({ path: join(directory, screenshotName), fullPage: true });
+						await context.close();
+				}
+				const stateContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+				const statePage = await stateContext.newPage();
+				await statePage.setExtraHTTPHeaders({ cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}` });
+				for (const state of [
+						{ file: "connected-apps-verified.png", applications: [{ name: "Elite+", status: "verified" as const, connectedAt: now }] },
+						{ file: "connected-apps-suspended.png", applications: [{ name: "HAPI Companion", status: "suspended" as const, connectedAt: now }] },
+						{ file: "connected-apps-empty.png", applications: [] }
+				]) {
+						applicationState = { applications: state.applications, hasMore: false };
+						const response = await statePage.goto(`${address}/account/connected-apps`);
+						expect(response?.status()).toBe(200);
+						if (state.applications.length) {
+								expect(await statePage.locator(".application-card").count()).toBe(1);
+								expect(await statePage.locator(".application-status").innerText())
+										.toBe(state.applications[0].status === "verified" ? "Verified" : "Suspended");
+						} else {
+								expect(await statePage.locator(".application-card").count()).toBe(0);
+								expect(await statePage.locator("main").innerText()).toContain("No completed connections recorded");
+						}
+						expect((await new AxeBuilder({ page: statePage }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze()).violations).toEqual([]);
+						await addSyntheticBanner(statePage);
+						await statePage.screenshot({ path: join(directory, state.file), fullPage: true });
+				}
+				await stateContext.close();
 		} finally {
 				await browser.close();
 				await app.close();
 		}
 }, 60000);
+
+async function addSyntheticBanner(page: Page): Promise<void> {
+	await page.evaluate(() => {
+		const pageNonce = document.querySelector<HTMLStyleElement>("style[nonce]")?.nonce;
+		if (!pageNonce) throw new Error("Missing page style nonce for screenshot banner");
+		const style = document.createElement("style");
+		style.nonce = pageNonce;
+		style.textContent = ".synthetic-preview-banner{position:relative;z-index:10;background:#fff3d4;color:#593c08;padding:8px 12px;text-align:center;font:700 12px system-ui;border-bottom:1px solid #d5bd79}";
+		document.head.append(style);
+		const banner = document.createElement("div");
+		banner.textContent = "SYNTHETIC DATA - UI PREVIEW";
+		banner.className = "synthetic-preview-banner";
+		document.body.prepend(banner);
+	});
+}
 
 it("renders the Security Center with accessible subject-scoped data at all target widths", async () => {
 		for (const flag of flags) delete process.env[flag];
