@@ -2,6 +2,8 @@
 
 ## Status
 
+> Update: the wire contract and trust mechanism are now fixed in [Package 4A-B](./HAPI-ID-Package-4A-B-ElitePlus-Ownership-Proof-Contract.md). Statements below that the format is "not selected" are superseded.
+
 **HAPI contract: PARTIAL. Live Elite+ binding: BLOCKED pending Base44 proof capability verification.**
 
 This package specifies the handoff and exercises the HAPI contract with synthetic identities. It does not configure a production proof verifier, change runtime routes or feature gates, access Elite+ member records, or create production links.

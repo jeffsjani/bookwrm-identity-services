@@ -36,12 +36,21 @@ export type VerifiedApplicationOwnershipProof = {
 		expiresAt: number;
 };
 
+// Server-held HAPI transaction values; remote verifiers must bind the exchange to all of them.
+export type ApplicationOwnershipProofExpectation = {
+		applicationId: string;
+		clientId: string;
+		transactionId: string;
+		nonce: string;
+		identitySubjectId: string;
+};
+
 export interface ApplicationOwnershipProofVerifier {
 		// Implementations must verify the proof signature with a key trusted specifically for
 		// applicationId/clientId before returning claims. The browser never supplies trusted claims.
 		verify(
 				proof: string,
-				expected: { applicationId: string; clientId: string }
+				expected: ApplicationOwnershipProofExpectation
 		): Promise<VerifiedApplicationOwnershipProof>;
 }
 
@@ -228,7 +237,10 @@ export class ApplicationAccountLinkCeremony {
 				try {
 						proof = await this.verifier.verify(input.ownershipProof, {
 								applicationId: transaction.applicationId,
-								clientId: transaction.clientId
+								clientId: transaction.clientId,
+								transactionId: transaction.id,
+								nonce: transaction.nonce,
+								identitySubjectId: transaction.identitySubjectId
 						});
 				} catch (error) {
 						if (error instanceof ApplicationOwnershipProofRejected) {

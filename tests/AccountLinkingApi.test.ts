@@ -585,6 +585,7 @@ describe("V2-D authenticated account-linking API", () => {
 				});
 				expect(start.statusCode).toBe(200);
 				const transactionId = start.json().transactionId as string;
+				expect(start.json()).toMatchObject({ hapiSubject: subject.id, applicationId: "ELITE_TEST", clientId: "ELITE_TEST" });
 				const externalAccountId = `synthetic-elite-${randomUUID()}`;
 				const proof = await createApplicationOwnershipProof(f, transactionId, externalAccountId);
 				const complete = await f.app.inject({

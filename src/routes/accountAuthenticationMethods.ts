@@ -586,6 +586,9 @@ export async function registerAccountAuthenticationMethodRoutes(
 						return {
 								transactionId: transaction.id,
 								nonce: transaction.nonce,
+								hapiSubject: transaction.identitySubjectId,
+								applicationId: transaction.applicationId,
+								clientId: transaction.clientId,
 								audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
 								expiresAt: new Date(transaction.expiresAt).toISOString()
 						};
