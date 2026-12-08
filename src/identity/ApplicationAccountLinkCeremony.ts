@@ -3,7 +3,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { HapiSessionAuthenticationMethod } from "../models/HapiSession.js";
 import { getRedisClient, oidcRedisKey, type RedisClient } from "../oidc/infrastructure/RedisInfrastructure.js";
 import {
+		ownershipProofExchangeId,
+		ownershipProofHash,
+		type ApplicationOwnershipProofRecovery
+} from "./ApplicationOwnershipProofRecovery.js";
+import {
 		ApplicationAccountLinkConflict,
+		type ApplicationAccountLink,
 		type ApplicationAccountLinks
 } from "./ApplicationAccountLinks.js";
 
@@ -36,7 +42,6 @@ export type VerifiedApplicationOwnershipProof = {
 		expiresAt: number;
 };
 
-// Server-held HAPI transaction values; remote verifiers must bind the exchange to all of them.
 export type ApplicationOwnershipProofExpectation = {
 		applicationId: string;
 		clientId: string;
@@ -104,14 +109,30 @@ if redis.call('GET', KEYS[3]) ~= ARGV[3] or redis.call('GET', KEYS[4]) ~= ARGV[4
 local ttl = math.min(tonumber(ARGV[2]), redis.call('PTTL', KEYS[1]))
 if ttl <= 0 then return 0 end
 redis.call('SET', KEYS[2], '1', 'PX', ttl)
+if ARGV[5] ~= '' then redis.call('SET', KEYS[5], ARGV[5], 'PX', ttl) end
 redis.call('DEL', KEYS[1], KEYS[3])
 return 1`;
+
+export type CompletedApplicationAccountLink = {
+		transaction: ApplicationAccountLinkTransaction;
+		proofHash: string;
+		link: ApplicationAccountLink;
+		created: boolean;
+};
 
 export class ApplicationAccountLinkTransactionStore {
 		constructor(
 				private readonly redis: RedisClient = getRedisClient(),
 				private readonly clock: () => number = () => Date.now()
 		) {}
+
+		async restore(transaction: ApplicationAccountLinkTransaction): Promise<boolean> {
+				const remaining = transaction.expiresAt - this.clock();
+				if (remaining <= 0) return false;
+				const stored = await this.redis.set(this.transactionKey(transaction.id), JSON.stringify(transaction),
+					"PX", remaining, "NX");
+				return stored === "OK";
+		}
 
 		async create(input: StartApplicationAccountLinkInput): Promise<ApplicationAccountLinkTransaction> {
 				const createdAt = this.clock();
@@ -147,6 +168,31 @@ export class ApplicationAccountLinkTransactionStore {
 				return transaction;
 		}
 
+		async findCompletion(id: string): Promise<CompletedApplicationAccountLink | null> {
+				if (!id) return null;
+				const raw = await this.redis.get(this.completionKey(id));
+				if (!raw) return null;
+				let value: unknown;
+				try {
+						value = JSON.parse(raw);
+				} catch {
+						return null;
+				}
+				if (!value || typeof value !== "object") return null;
+				const item = value as Partial<CompletedApplicationAccountLink>;
+				const transaction = item.transaction;
+				const link = item.link;
+				if (!transaction || transaction.version !== 1 || transaction.id !== id ||
+						transaction.consentGiven !== true || typeof transaction.identitySubjectId !== "string" ||
+						typeof transaction.sessionId !== "string" || typeof transaction.applicationId !== "string" ||
+						typeof transaction.clientId !== "string" || typeof transaction.nonce !== "string" ||
+						typeof item.proofHash !== "string" ||
+						!link || typeof link.id !== "string" || link.identitySubjectId !== transaction.identitySubjectId ||
+						link.applicationId !== transaction.applicationId || typeof link.externalAccountId !== "string" ||
+						typeof item.created !== "boolean") return null;
+				return item as CompletedApplicationAccountLink;
+		}
+
 		async reserveProof(id: string, applicationId: string, proofId: string): Promise<ApplicationAccountLinkTransaction | null> {
 				const transaction = await this.findById(id);
 				if (!transaction || transaction.applicationId !== applicationId || !proofId) return null;
@@ -159,15 +205,22 @@ export class ApplicationAccountLinkTransactionStore {
 				return reserved === 1 ? transaction : null;
 		}
 
-		async consume(id: string, applicationId: string, proofId: string): Promise<ApplicationAccountLinkTransaction | null> {
+		async consume(
+				id: string,
+				applicationId: string,
+				proofId: string,
+				completion?: CompletedApplicationAccountLink
+		): Promise<ApplicationAccountLinkTransaction | null> {
 				const transaction = await this.findById(id);
 				if (!transaction || transaction.applicationId !== applicationId || !proofId) return null;
 				const remaining = transaction.expiresAt - this.clock();
 				if (remaining <= 0) return null;
 
-				const consumed = await this.redis.eval(CONSUME_TRANSACTION_SCRIPT, 4,
+				const consumed = await this.redis.eval(CONSUME_TRANSACTION_SCRIPT, 5,
 						this.transactionKey(id), this.consumedKey(id), this.reservationKey(id),
-						this.proofKey(applicationId, proofId), JSON.stringify(transaction), remaining, digest(proofId), id);
+						this.proofKey(applicationId, proofId), this.completionKey(id),
+						JSON.stringify(transaction), remaining, digest(proofId), id,
+						completion ? JSON.stringify(completion) : "");
 				return consumed === 1 ? transaction : null;
 		}
 
@@ -200,6 +253,10 @@ export class ApplicationAccountLinkTransactionStore {
 				return oidcRedisKey(`application_account_link_reservation:${digest(id)}`);
 		}
 
+		private completionKey(id: string): string {
+				return oidcRedisKey(`application_account_link_completion:${digest(id)}`);
+		}
+
 		private proofKey(applicationId: string, proofId: string): string {
 				return oidcRedisKey(`application_account_link_proof:${digest(applicationId)}:${digest(proofId)}`);
 		}
@@ -210,7 +267,8 @@ export class ApplicationAccountLinkCeremony {
 				private readonly links: ApplicationAccountLinks,
 				private readonly transactions: ApplicationAccountLinkTransactionStore,
 				private readonly verifier: ApplicationOwnershipProofVerifier,
-				private readonly clock: () => number = () => Date.now()
+				private readonly clock: () => number = () => Date.now(),
+				private readonly recovery?: ApplicationOwnershipProofRecovery
 		) {}
 
 		async start(input: StartApplicationAccountLinkInput): Promise<ApplicationAccountLinkTransaction> {
@@ -227,10 +285,52 @@ export class ApplicationAccountLinkCeremony {
 				transactionId: string;
 				ownershipProof: string;
 		}): Promise<{ link: Awaited<ReturnType<ApplicationAccountLinks["reconcile"]>>["link"]; created: boolean }> {
-				const transaction = await this.transactions.findById(input.transactionId);
+				const completed = await this.completedResult(input);
+				if (completed) return completed;
+
+				let transaction = await this.transactions.findById(input.transactionId);
+				if (!transaction && this.recovery) {
+						const proofHash = ownershipProofHash(input.ownershipProof);
+						const intent = await this.recovery.find(input.transactionId, proofHash);
+						if (intent) {
+								const createdAt = intent.createdAt ?? this.clock() - APPLICATION_ACCOUNT_LINK_TTL_MS;
+								const expiresAt = intent.expiresAt ?? createdAt + APPLICATION_ACCOUNT_LINK_TTL_MS;
+								const restored: ApplicationAccountLinkTransaction = {
+										version: 1,
+										id: intent.transactionId,
+										identitySubjectId: intent.identitySubjectId,
+										sessionId: intent.sessionId,
+										applicationId: intent.applicationId,
+										clientId: intent.clientId,
+										nonce: intent.nonce,
+										consentGiven: true,
+										createdAt,
+										expiresAt
+								};
+								if (expiresAt <= this.clock() || !await this.transactions.restore(restored)) transaction = null;
+								else transaction = restored;
+						}
+				}
 				if (!transaction || transaction.identitySubjectId !== input.identitySubjectId ||
 						transaction.sessionId !== input.sessionId || !transaction.consentGiven) {
 						throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
+				}
+
+				const proofHash = ownershipProofHash(input.ownershipProof);
+				const exchangeId = ownershipProofExchangeId(transaction.id, input.ownershipProof);
+				if (this.recovery) {
+						const reserved = await this.recovery.reserve({
+								transactionId: transaction.id,
+								identitySubjectId: transaction.identitySubjectId,
+								sessionId: transaction.sessionId,
+								applicationId: transaction.applicationId,
+								clientId: transaction.clientId,
+								nonce: transaction.nonce,
+								proofHash,
+								exchangeId,
+								status: "intent_created"
+						});
+						if (!reserved) throw new ApplicationAccountLinkError("PROOF_REJECTED");
 				}
 
 				let proof: VerifiedApplicationOwnershipProof;
@@ -252,7 +352,12 @@ export class ApplicationAccountLinkCeremony {
 				if (!this.proofMatches(transaction, proof)) {
 						throw new ApplicationAccountLinkError("PROOF_REJECTED");
 				}
+				if (this.recovery) {
+						await this.recovery.markRemoteVerified(transaction.id, proofHash);
+				}
 				if (!await this.transactions.reserveProof(transaction.id, transaction.applicationId, proof.proofId)) {
+						const priorCompletion = await this.completedResult(input);
+						if (priorCompletion) return priorCompletion;
 						throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
 				}
 
@@ -268,8 +373,22 @@ export class ApplicationAccountLinkCeremony {
 										authenticationMethod: input.authenticationMethod
 								}
 						});
-						const consumed = await this.transactions.consume(transaction.id, transaction.applicationId, proof.proofId);
-						if (!consumed) throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
+						if (this.recovery) {
+							await this.recovery.markCanonicalPersisted(transaction.id, proofHash);
+						}
+						const completion: CompletedApplicationAccountLink = {
+								transaction,
+								proofHash: digest(input.ownershipProof),
+								link: result.link,
+								created: result.created
+						};
+						const consumed = await this.transactions.consume(
+								transaction.id, transaction.applicationId, proof.proofId, completion);
+						if (!consumed) {
+								const priorCompletion = await this.completedResult(input);
+								if (priorCompletion) return priorCompletion;
+								throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
+						}
 						return { link: result.link, created: result.created };
 				} catch (error) {
 						if (error instanceof ApplicationAccountLinkConflict) {
@@ -279,6 +398,23 @@ export class ApplicationAccountLinkCeremony {
 						}
 						throw error;
 				}
+		}
+
+		private async completedResult(input: AuthenticatedLinkInitiator & {
+				transactionId: string;
+				ownershipProof: string;
+		}): Promise<{ link: ApplicationAccountLink; created: boolean } | null> {
+				const completed = await this.transactions.findCompletion(input.transactionId);
+				if (!completed || completed.transaction.identitySubjectId !== input.identitySubjectId ||
+						completed.transaction.sessionId !== input.sessionId ||
+						digest(input.ownershipProof) !== completed.proofHash) return null;
+
+				const link = await this.links.find(completed.transaction.applicationId, completed.link.externalAccountId);
+				if (!link || link.id !== completed.link.id || link.identitySubjectId !== input.identitySubjectId ||
+						link.status !== "active") {
+						throw new ApplicationAccountLinkError("LINK_CONFLICT");
+				}
+				return { link, created: completed.created };
 		}
 
 		private proofMatches(

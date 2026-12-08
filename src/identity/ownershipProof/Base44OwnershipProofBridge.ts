@@ -9,15 +9,10 @@ import {
 	type VerifiedApplicationOwnershipProof
 } from "../ApplicationAccountLinkCeremony.js";
 
-// Server-to-server ownership-proof exchange between HAPI ID and a Base44 application backend.
-// The browser only ever carries an opaque one-time code; every trusted claim (the Base44 user ID
-// included) comes from the HMAC-authenticated exchange response.
-
 export const OWNERSHIP_BRIDGE_VERSION = 1;
 export const OWNERSHIP_EXCHANGE_FUNCTION = "hapiOwnershipProofExchange";
 export const OWNERSHIP_BRIDGE_ISSUER = HAPI_PRODUCTION_ISSUER;
 export const OWNERSHIP_BRIDGE_MAX_SKEW_MS = 60_000;
-export const OWNERSHIP_BRIDGE_REPLAY_NAMESPACE = "hapi-ownership-bridge";
 export const OWNERSHIP_BRIDGE_HEADERS = {
 	keyId: "x-hapi-bridge-key-id",
 	timestamp: "x-hapi-bridge-timestamp",
@@ -33,7 +28,6 @@ const HKDF_SALT = "hapi-ownership-bridge-v1";
 
 export type BridgeDirection = "request" | "response";
 
-// Separate keys per direction so a captured request signature can never validate as a response.
 export function deriveBridgeKey(secret: string, direction: BridgeDirection): Buffer {
 	if (!secret) throw new Error("Ownership bridge secret is required");
 	return Buffer.from(hkdfSync("sha256", secret, HKDF_SALT, `hapi-ownership-bridge/${direction}/v1`, 32));
@@ -55,7 +49,8 @@ export function responseCanonicalString(input: {
 		sha256Hex(input.body)].join("\n");
 }
 
-const hmacHex = (key: Buffer, canonical: string) => `v1=${createHmac("sha256", key).update(canonical).digest("hex")}`;
+const hmacHex = (key: Buffer, canonical: string) =>
+	`v1=${createHmac("sha256", key).update(canonical).digest("hex")}`;
 
 export function signExchangeRequest(secret: string, input: Parameters<typeof requestCanonicalString>[0]): string {
 	return hmacHex(deriveBridgeKey(secret, "request"), requestCanonicalString(input));
@@ -67,14 +62,15 @@ export function signExchangeResponse(secret: string, input: Parameters<typeof re
 
 export function signaturesEqual(expected: string, actual: string | undefined): boolean {
 	if (typeof actual !== "string") return false;
-	const a = Buffer.from(expected);
-	const b = Buffer.from(actual);
-	return a.length === b.length && timingSafeEqual(a, b);
+	const expectedBytes = Buffer.from(expected);
+	const actualBytes = Buffer.from(actual);
+	return expectedBytes.length === actualBytes.length && timingSafeEqual(expectedBytes, actualBytes);
 }
 
-// Retries of the same HAPI transaction/code reuse one exchange ID so Base44 can replay its stored result.
 export function deterministicExchangeId(transactionId: string, proofCode: string): string {
-	return createHash("sha256").update(`hapi-exchange-v1\n${transactionId}\n${proofCode}`).digest("base64url");
+	return createHash("sha256")
+		.update(`hapi-exchange-v1\n${transactionId}\n${proofCode}`)
+		.digest("base64url");
 }
 
 export type BridgeKeyring = {
@@ -85,9 +81,7 @@ export type BridgeKeyring = {
 export type OwnershipExchangeRegistration = {
 	applicationId: string;
 	clientId: string;
-	// Identifies the Base44 application in responses (for example "base44:<app id>").
 	responseIssuer: string;
-	// keys[0] signs; the Base44 side accepts the current and next key during rotation.
 	keys: BridgeKeyring[];
 };
 
@@ -139,8 +133,10 @@ const REQUIRED_RESPONSE_STRINGS = [
 	"hapi_subject", "application_id", "client_id", "base44_user_id"
 ] as const;
 
-// HAPI-side trusted verifier. A request HMAC alone proves nothing about the answer, so the response must
-// carry its own HMAC (derived response key) over the request signature, status, timestamp and body.
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value : undefined;
+}
+
 export class Base44OwnershipProofVerifier implements ApplicationOwnershipProofVerifier {
 	constructor(
 		private readonly registrations: OwnershipExchangeRegistration[],
@@ -148,11 +144,16 @@ export class Base44OwnershipProofVerifier implements ApplicationOwnershipProofVe
 		private readonly clock: () => number = () => Date.now()
 	) {}
 
-	async verify(proof: string, expected: ApplicationOwnershipProofExpectation): Promise<VerifiedApplicationOwnershipProof> {
+	async verify(
+		proof: string,
+		expected: ApplicationOwnershipProofExpectation
+	): Promise<VerifiedApplicationOwnershipProof> {
 		const registration = this.registrations.find(item =>
 			item.applicationId === expected.applicationId && item.clientId === expected.clientId);
 		const signingKey = registration?.keys[0];
-		if (!registration || !signingKey || !proof || proof.length > 512) throw new ApplicationOwnershipProofRejected();
+		if (!registration || !signingKey || !proof || proof.length > 512) {
+			throw new ApplicationOwnershipProofRejected();
+		}
 
 		const exchangeId = deterministicExchangeId(expected.transactionId, proof);
 		const requestBody: OwnershipExchangeRequestBody = {
@@ -170,7 +171,9 @@ export class Base44OwnershipProofVerifier implements ApplicationOwnershipProofVe
 		const body = JSON.stringify(requestBody);
 		const timestamp = String(Math.floor(this.clock() / 1000));
 		const requestNonce = randomBytes(16).toString("base64url");
-		const signature = signExchangeRequest(signingKey.secret, { keyId: signingKey.keyId, timestamp, requestNonce, body });
+		const signature = signExchangeRequest(signingKey.secret, {
+			keyId: signingKey.keyId, timestamp, requestNonce, body
+		});
 
 		let response: Awaited<ReturnType<BridgeTransport>>;
 		try {
@@ -191,12 +194,16 @@ export class Base44OwnershipProofVerifier implements ApplicationOwnershipProofVe
 		if (response.status !== 200) throw new ApplicationOwnershipProofRejected();
 
 		const responseTimestamp = response.headers[OWNERSHIP_BRIDGE_HEADERS.responseTimestamp];
+		const parsedResponseTime = responseTimestamp && /^\d+$/.test(responseTimestamp)
+			? Number(responseTimestamp) * 1000 : Number.NaN;
 		const expectedSignature = signExchangeResponse(signingKey.secret, {
-			status: response.status, requestSignature: signature,
-			timestamp: responseTimestamp ?? "", body: response.body
+			status: response.status,
+			requestSignature: signature,
+			timestamp: responseTimestamp ?? "",
+			body: response.body
 		});
-		const skew = Math.abs(this.clock() - Number(responseTimestamp) * 1000);
-		if (!responseTimestamp || !Number.isFinite(skew) || skew > OWNERSHIP_BRIDGE_MAX_SKEW_MS ||
+		const skew = Math.abs(this.clock() - parsedResponseTime);
+		if (!Number.isFinite(parsedResponseTime) || skew > OWNERSHIP_BRIDGE_MAX_SKEW_MS ||
 			!signaturesEqual(expectedSignature, response.headers[OWNERSHIP_BRIDGE_HEADERS.responseSignature])) {
 			throw new ApplicationOwnershipProofRejected();
 		}
@@ -234,9 +241,26 @@ function parseResponse(raw: string): OwnershipExchangeResponseBody | null {
 	if (!value || typeof value !== "object") return null;
 	const item = value as Record<string, unknown>;
 	if (item.version !== OWNERSHIP_BRIDGE_VERSION || item.status !== "verified" ||
-		!Number.isSafeInteger(item.issued_at) || !Number.isSafeInteger(item.expires_at)) return null;
-	for (const field of REQUIRED_RESPONSE_STRINGS) {
-		if (typeof item[field] !== "string" || !(item[field] as string).trim()) return null;
-	}
-	return item as unknown as OwnershipExchangeResponseBody;
+		typeof item.issued_at !== "number" || !Number.isSafeInteger(item.issued_at) ||
+		typeof item.expires_at !== "number" || !Number.isSafeInteger(item.expires_at)) return null;
+	const strings = Object.fromEntries(REQUIRED_RESPONSE_STRINGS.map(field =>
+		[field, nonEmptyString(item[field])]));
+	if (REQUIRED_RESPONSE_STRINGS.some(field => !strings[field])) return null;
+	return {
+		version: OWNERSHIP_BRIDGE_VERSION,
+		status: "verified",
+		issuer: strings.issuer!,
+		audience: strings.audience!,
+		exchange_id: strings.exchange_id!,
+		request_nonce: strings.request_nonce!,
+		proof_id: strings.proof_id!,
+		transaction_id: strings.transaction_id!,
+		nonce: strings.nonce!,
+		hapi_subject: strings.hapi_subject!,
+		application_id: strings.application_id!,
+		client_id: strings.client_id!,
+		base44_user_id: strings.base44_user_id!,
+		issued_at: item.issued_at,
+		expires_at: item.expires_at
+	};
 }

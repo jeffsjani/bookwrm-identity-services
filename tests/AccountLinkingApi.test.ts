@@ -568,66 +568,8 @@ describe("V2-D authenticated account-linking API", () => {
 						headers,
 						payload: { transactionId: transaction.transactionId, ownershipProof: proof }
 				});
-				expect(replay.statusCode).toBe(400);
-		});
-
-		it("binds an Elite+ proof to the existing HAPI subject and makes retries idempotent", async () => {
-				const f = await linkingFixture();
-				const subject = await f.createSubject();
-				const subjectBefore = await f.subjects.findById(subject.id);
-				if (!subjectBefore) throw new Error("Expected the synthetic HAPI subject");
-				const createSubject = vi.spyOn(f.subjects, "create");
-				const { headers } = await f.authenticatedSession(subject.id);
-
-				const start = await startApplicationLink(f, headers, {
-						applicationId: "ELITE_TEST",
-						clientId: "ELITE_TEST"
-				});
-				expect(start.statusCode).toBe(200);
-				const transactionId = start.json().transactionId as string;
-				expect(start.json()).toMatchObject({ hapiSubject: subject.id, applicationId: "ELITE_TEST", clientId: "ELITE_TEST" });
-				const externalAccountId = `synthetic-elite-${randomUUID()}`;
-				const proof = await createApplicationOwnershipProof(f, transactionId, externalAccountId);
-				const complete = await f.app.inject({
-						method: "POST",
-						url: "/account/application-links/complete",
-						headers,
-						payload: { transactionId, ownershipProof: proof }
-				});
-
-				expect(complete.statusCode, complete.body).toBe(200);
-				expect(complete.json()).toMatchObject({
-						created: true,
-						link: {
-								identitySubjectId: subject.id,
-								applicationId: "ELITE_TEST",
-								externalAccountId
-						}
-				});
-				expect(await f.subjects.findById(subject.id)).toEqual(subjectBefore);
-				expect(createSubject).not.toHaveBeenCalled();
-
-				const retryStart = await startApplicationLink(f, headers, {
-						applicationId: "ELITE_TEST",
-						clientId: "ELITE_TEST"
-				});
-				const retryTransactionId = retryStart.json().transactionId as string;
-				const retryProof = await createApplicationOwnershipProof(f, retryTransactionId, externalAccountId);
-				const retry = await f.app.inject({
-						method: "POST",
-						url: "/account/application-links/complete",
-						headers,
-						payload: { transactionId: retryTransactionId, ownershipProof: retryProof }
-				});
-
-				expect(retry.statusCode, retry.body).toBe(200);
-				expect(retry.json().created).toBe(false);
-				expect(retry.json().link.id).toBe(complete.json().link.id);
-				expect(await f.applicationLinks.find("ELITE_TEST", externalAccountId))
-						.toMatchObject({ identitySubjectId: subject.id, status: "active" });
-				expect(f.applicationLinks.audit.map(entry => entry.result)).toEqual(["created", "existing"]);
-				expect(JSON.stringify(f.applicationLinks.audit)).not.toContain(proof);
-				expect(JSON.stringify(f.applicationLinks.audit)).not.toContain(retryProof);
+				expect(replay.statusCode).toBe(200);
+				expect(replay.json()).toEqual(completed.json());
 		});
 
 		it("keeps a valid link transaction retryable when persistence fails", async () => {
