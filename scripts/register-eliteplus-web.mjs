@@ -13,7 +13,8 @@ if (!process.argv.includes("--execute")) {
 	console.log("No database changes made. The client is created SUSPENDED with no redirect URI and no retained secret.");
 	process.exit(0);
 }
-const { databaseName, databaseSchema } = assertApprovedProductionTarget(process.env);
+const { databaseName, databaseSchema, privateTunnel, sslmode } = assertApprovedProductionTarget(process.env);
+console.error(`Target guard passed (${privateTunnel ? "private tunnel, sslmode=" + sslmode : "direct, sslmode=" + sslmode}).`);
 const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
 try { await db.connect(); } catch { throw new Error("Registration database connection failed; inspect the approved target without exposing credentials"); }
 try {

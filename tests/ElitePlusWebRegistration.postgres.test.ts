@@ -112,6 +112,78 @@ describe.skipIf(!databaseUrl)("eliteplus-web link-only registration on disposabl
 		expect(await count("registry_provisioning_audit").catch(() => 0)).toBe(0);
 	});
 
+
+	it.each([
+		["wrong tenant UUID in the database", async () => {
+			await db.query("TRUNCATE oidc_clients, applications, tenants CASCADE");
+			await db.query(`INSERT INTO tenants (id,name,slug,status,created_at,updated_at) VALUES ('11111111-1111-4111-8111-111111111111','Elite+ Sports','eliteplus-sports','active',now(),now())`);
+		}, /tenant/],
+		["a missing sibling client", async () => { await db.query("DELETE FROM oidc_clients WHERE client_id='eliteplus-sso-sandbox'"); }, /sibling/],
+		["an active sibling client", async () => { await db.query("UPDATE oidc_clients SET status='active' WHERE client_id='eliteplus-enrollment'"); }, /sibling/],
+		["a sibling client in another tenant", async () => {
+			const other = randomUUID();
+			await db.query(`INSERT INTO tenants (id,name,slug,status,created_at,updated_at) VALUES ($1,'Other','other','active',now(),now())`, [other]);
+			await db.query("UPDATE applications SET tenant_id=$1 WHERE slug='eliteplus-enrollment'", [other]);
+		}, /sibling/]
+	])("refuses before any insert: %s", async (_name, mutate, message) => {
+		await seedTenantAndSiblings();
+		await mutate();
+		const before = [await count("applications"), await count("oidc_clients")];
+		await expect(register()).rejects.toThrow(message);
+		expect([await count("applications"), await count("oidc_clients")]).toEqual(before);
+	});
+
+	it("rejects a conflicting existing eliteplus-web client (wrong application) without changes", async () => {
+		await seedTenantAndSiblings();
+		const [enroll] = await rows("SELECT id FROM applications WHERE slug='eliteplus-enrollment'");
+		await db.query(`INSERT INTO oidc_clients (id,application_id,client_id,client_secret,redirect_uris,scopes,grant_types,response_types,token_endpoint_auth_method,require_pkce,created_at,updated_at,status)
+			VALUES (gen_random_uuid(),$1,'eliteplus-web','scrypt$16384$8$1$a$b','{}','{openid,email,profile}','{authorization_code}','{code}','client_secret_basic',true,now(),now(),'suspended')`, [enroll.id]);
+		await expect(register()).rejects.toThrow();
+		expect([await count("applications"), await count("oidc_clients")]).toEqual([2, 3]);
+	});
+
+
+	it("end to end through the CLI in private-tunnel mode (loopback, sslmode=disable): created, then idempotent, with the audit row", async () => {
+		const url = new URL(databaseUrl!);
+		const tunnelDb = `hapi_disposable_tun_${randomUUID().slice(0, 8)}`;
+		await admin.query(`CREATE DATABASE ${tunnelDb}`);
+		const tdb = new pg.Client({ connectionString: new URL(`/${tunnelDb}`, url).toString() });
+		try {
+			await tdb.connect();
+			await tdb.query(readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8"));
+			await tdb.query(`INSERT INTO tenants (id,name,slug,status,created_at,updated_at) VALUES ($1,'Elite+ Sports','eliteplus-sports','active',now(),now())`, [tenantId]);
+			for (const slug of ["eliteplus-enrollment", "eliteplus-sso-sandbox"]) {
+				const appId = randomUUID();
+				await tdb.query(`INSERT INTO applications (id,tenant_id,name,slug,status,created_at,updated_at,application_key,allowed_authentication_methods,allowed_identity_providers,face_setup_enabled)
+					VALUES ($1,$2,$3,$3,'active',now(),now(),$4,'{HAPI_EMAIL}','{}',false)`, [appId, tenantId, slug, slug.toUpperCase().replaceAll("-", "_")]);
+				await tdb.query(`INSERT INTO oidc_clients (id,application_id,client_id,client_secret,redirect_uris,scopes,grant_types,response_types,token_endpoint_auth_method,require_pkce,created_at,updated_at,status)
+					VALUES (gen_random_uuid(),$1,$2,'scrypt$x','{https://x.example/cb}','{openid}','{authorization_code}','{code}','client_secret_basic',true,now(),now(),'suspended')`, [appId, slug]);
+			}
+			const env = (over: Record<string, string> = {}) => ({ PATH: process.env.PATH, HAPI_APP_PROVISIONING_ACKNOWLEDGED: "true", HAPI_APP_PROVISIONING_TARGET: "https://id.hapiinc.com",
+				OIDC_ISSUER: "https://id.hapiinc.com", HAPI_APP_PROVISIONING_TUNNEL_ACKNOWLEDGED: "railway-private-ssh", HAPI_APP_PROVISIONING_DATABASE_HOST: url.hostname,
+				HAPI_APP_PROVISIONING_DATABASE_PORT: url.port, HAPI_APP_PROVISIONING_DATABASE_NAME: tunnelDb, HAPI_APP_PROVISIONING_DATABASE_SCHEMA: "public",
+				DATABASE_URL: `postgres://${url.username}:${url.password}@${url.host}/${tunnelDb}?sslmode=disable`, ...over });
+			const run = (over?: Record<string, string>) => spawnSync(process.execPath, ["scripts/register-eliteplus-web.mjs", "--execute"], { encoding: "utf8", env: env(over) });
+			expect(run({ HAPI_APP_PROVISIONING_TUNNEL_ACKNOWLEDGED: "" }).status).not.toBe(0);
+			expect(run({ HAPI_APP_PROVISIONING_DATABASE_PORT: "1" }).status).not.toBe(0);
+			expect(run({ HAPI_APP_PROVISIONING_DATABASE_NAME: "hapi_disposable_other" }).status).not.toBe(0);
+			expect((await tdb.query("SELECT count(*)::int AS n FROM applications")).rows[0].n).toBe(2);
+			const first = run();
+			expect(first.status).toBe(0);
+			expect(first.stderr).toContain("private tunnel");
+			const created = JSON.parse(first.stdout);
+			expect(created).toMatchObject({ action: "created", clientId: "eliteplus-web", status: "suspended" });
+			expect(first.stdout + first.stderr).not.toMatch(/postgres(ql)?:\/\//);
+			const second = JSON.parse(run().stdout);
+			expect(second).toEqual({ ...created, action: "unchanged" });
+			expect((await tdb.query("SELECT count(*)::int AS n FROM registry_provisioning_audit")).rows[0].n).toBe(1);
+			expect((await tdb.query("SELECT count(*)::int AS n FROM oidc_clients WHERE client_id='eliteplus-web' AND status='suspended' AND redirect_uris='{}'")).rows[0].n).toBe(1);
+		} finally {
+			await tdb.end().catch(() => undefined);
+			await admin.query(`DROP DATABASE IF EXISTS ${tunnelDb}`);
+		}
+	}, 60_000);
+
 	it("rejects an existing client whose settings (callback) differ, leaving it untouched", async () => {
 		await seedTenantAndSiblings();
 		const { applicationId } = await register();

@@ -17,6 +17,7 @@ export const LINK_ONLY_PLAN = Object.freeze({
 	tenant: Object.freeze({ id: "e550fc5d-bde2-4ce5-9b0b-a085ce0b4209", slug: "eliteplus-sports" }),
 	application: Object.freeze({ name: "Elite+ Sports (elitesports.ai)", slug: "eliteplus-web", applicationKey: "ELITEPLUS",
 		allowedAuthenticationMethods: Object.freeze(["HAPI_EMAIL"]), allowedIdentityProviders: Object.freeze([]) }),
+	siblingClients: Object.freeze(["eliteplus-enrollment", "eliteplus-sso-sandbox"]),
 	client: Object.freeze({ clientId: "eliteplus-web", redirectUris: Object.freeze([]), scopes: Object.freeze(["openid", "email", "profile"]),
 		grantTypes: Object.freeze(["authorization_code"]), responseTypes: Object.freeze(["code"]), authMethod: "client_secret_basic", requirePkce: true })
 });
@@ -50,6 +51,14 @@ export async function registerLinkOnlyClient(client, approvedDatabaseName, appro
 		const tenants = await client.query("SELECT id, slug, status FROM tenants WHERE slug=$1 OR id=$2", [t.slug, t.id]);
 		if (tenants.rows.length !== 1 || tenants.rows[0].id !== t.id || tenants.rows[0].slug !== t.slug || tenants.rows[0].status !== "active") {
 			throw new ProvisioningError("approved active tenant not found exactly once; refusing mutation (the tenant is never created here)");
+		}
+
+		// Destination consistency: the expected sibling Elite+ clients must exist, be suspended and belong to this tenant.
+		const siblings = await client.query(
+			`SELECT c.client_id, c.status, a.tenant_id FROM oidc_clients c JOIN applications a ON a.id=c.application_id WHERE c.client_id = ANY($1)`, [plan.siblingClients]);
+		if (siblings.rows.length !== plan.siblingClients.length ||
+			!plan.siblingClients.every(id => siblings.rows.some(r => r.client_id === id && r.status === "suspended" && r.tenant_id === t.id))) {
+			throw new ProvisioningError("expected suspended Elite+ sibling clients not found in the approved tenant; refusing mutation");
 		}
 
 		// Recheck for an equivalent registration under any other identifier.
