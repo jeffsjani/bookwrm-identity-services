@@ -568,7 +568,8 @@ describe("V2-D authenticated account-linking API", () => {
 						headers,
 						payload: { transactionId: transaction.transactionId, ownershipProof: proof }
 				});
-				expect(replay.statusCode).toBe(400);
+				expect(replay.statusCode).toBe(200);
+				expect(replay.json()).toEqual(completed.json());
 		});
 
 		it("keeps a valid link transaction retryable when persistence fails", async () => {

@@ -29,6 +29,7 @@ import { configureEmailVerification, type ConfiguredEmailOIDCHandoff } from "./a
 import { configureRegistration } from "./registration/RegistrationComposition.js";
 import { configureFaceEnrollment } from "./authenticators/FaceEnrollmentComposition.js";
 import { configureFaceSetupCeremony } from "./authenticators/FaceSetupComposition.js";
+import { configureElitePlusOwnershipProof } from "./identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { registerCorsPolicy } from "./security/CorsPolicy.js";
 import { enforceDeploymentIssuerPin, HAPI_PRODUCTION_ISSUER } from "./config/IssuerPolicy.js";
 import { registerStagingTestConsole, STAGING_ISSUER } from "./oidc/StagingTestConsole.js";
@@ -114,6 +115,7 @@ await registerIdentityAccountLinkRoutes(app, { enabled: !isStagingIssuer && !isH
 let googleLinkVerifier: GoogleIdentityTokenVerifier | undefined;
 let appleLinkVerifier: AppleIdentityTokenVerifier | undefined;
 let emailAuthentication: ConfiguredEmailOIDCHandoff | undefined;
+const applicationAccountLinkCeremony = configureElitePlusOwnershipProof(issuer);
 const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessionsProvider: () => oidcService.getSessionService(),
 		transactionsProvider: () => oidcService.getFederationTransactions(),
@@ -132,6 +134,7 @@ const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(ap
 				if (!config) return null;
 				return googleLinkVerifier ??= new GoogleIdentityTokenVerifier({ expectedAudiences: [config.clientId] });
 		},
+		...(applicationAccountLinkCeremony ? { applicationAccountLinkCeremony } : {}),
 		appleVerifier: () => {
 				if (!featureFlags.isAppleFederationEnabled()) return null;
 				const config = configuration.getAppleFederationConfiguration();

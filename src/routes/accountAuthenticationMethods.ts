@@ -26,6 +26,7 @@ import {
 } from "../identity/sessions/HapiSessionService.js";
 import type { HapiSession } from "../models/HapiSession.js";
 import type { ExternalIdentityProvider, IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
+import { OwnershipBridgeUnavailable } from "../identity/ownershipProof/Base44OwnershipProofBridge.js";
 import { OIDCRateLimiter } from "../oidc/infrastructure/OIDCRateLimiter.js";
 import { RefreshTokenRotationService } from "../oidc/refresh/RefreshTokenRotationService.js";
 import { alert, csrfField, escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
@@ -586,6 +587,9 @@ export async function registerAccountAuthenticationMethodRoutes(
 						return {
 								transactionId: transaction.id,
 								nonce: transaction.nonce,
+								hapiSubject: transaction.identitySubjectId,
+								applicationId: transaction.applicationId,
+								clientId: transaction.clientId,
 								audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
 								expiresAt: new Date(transaction.expiresAt).toISOString()
 						};
@@ -620,6 +624,9 @@ export async function registerAccountAuthenticationMethodRoutes(
 						});
 						return { link: result.link, created: result.created };
 				} catch (error) {
+						if (error instanceof OwnershipBridgeUnavailable) {
+								return reply.code(503).send({ error: "ownership_proof_service_unavailable" });
+						}
 						if (error instanceof ApplicationAccountLinkError) {
 								switch (error.code) {
 										case "INVALID_TRANSACTION":

@@ -191,6 +191,24 @@ CREATE TABLE IF NOT EXISTS application_account_link_audit (
 	occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Durable intent for ownership-proof recovery. Plaintext proof codes are never stored.
+CREATE TABLE IF NOT EXISTS application_ownership_exchange_intents (
+	id UUID PRIMARY KEY,
+	transaction_id UUID NOT NULL,
+	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
+	session_id TEXT NOT NULL,
+	application_id UUID NOT NULL REFERENCES applications(id),
+	client_id TEXT NOT NULL,
+	nonce TEXT NOT NULL,
+	proof_hash TEXT NOT NULL,
+	exchange_id TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('intent_created','remote_verified','canonical_persisted')),
+	created_at TIMESTAMPTZ NOT NULL,
+	expires_at TIMESTAMPTZ NOT NULL,
+	updated_at TIMESTAMPTZ NOT NULL,
+	UNIQUE(transaction_id, proof_hash)
+);
+
 -- Legacy writes retain their original API and atomically satisfy the new uniqueness rules.
 CREATE OR REPLACE FUNCTION mirror_bookwrm_account_link() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE app_id UUID;

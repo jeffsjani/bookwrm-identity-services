@@ -22,6 +22,12 @@ import { PostgresTenantRepository } from "../src/identity/PostgresTenantReposito
 import { HapiSessionService, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import { HAPI_CSRF_HEADER, registerAccountAuthenticationMethodRoutes } from "../src/routes/accountAuthenticationMethods.js";
+import {
+	PostgresApplicationOwnershipProofRecovery,
+	ownershipProofHash,
+	ownershipProofExchangeId
+} from "../src/identity/ApplicationOwnershipProofRecovery.js";
+import { execFileSync } from "node:child_process";
 import type { RedisClient } from "../src/oidc/infrastructure/RedisInfrastructure.js";
 
 const databaseUrl = process.env.HAPI_STAGING_LINK_TEST_DATABASE_URL;
@@ -68,13 +74,16 @@ describe.skipIf(!databaseUrl || !redisUrl)("HAPI_STAGING application-link accept
 	const clientId = "staging-web";
 	const ownerSubjectId = randomUUID();
 	const otherSubjectId = randomUUID();
+	const faultSubjectId = randomUUID();
+	const redisFaultSubjectId = randomUUID();
 	const ownerOidcSubject = randomUUID();
 	let now = Date.now();
 	const clock = () => new Date(now);
 	const sessions = new HapiSessionService(new InMemoryHapiSessionRepository(), undefined, clock);
 	const verifier = new StagingTestOwnershipProofVerifier();
 	const transactions = new ApplicationAccountLinkTransactionStore(redis, () => now);
-	const ceremony = new ApplicationAccountLinkCeremony(links, transactions, verifier, () => now);
+	const recovery = new PostgresApplicationOwnershipProofRecovery(pool);
+	const ceremony = new ApplicationAccountLinkCeremony(links, transactions, verifier, () => now, recovery);
 	const app = Fastify();
 	const identityDdl = readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8");
 	const previousFeatureFlag = process.env.HAPI_ACCOUNT_LINKING_API_ENABLED;
@@ -109,7 +118,9 @@ describe.skipIf(!databaseUrl || !redisUrl)("HAPI_STAGING application-link accept
 		});
 		for (const [id, oidcSubject, email] of [
 			[ownerSubjectId, ownerOidcSubject, `owner-${randomUUID()}@example.invalid`],
-			[otherSubjectId, randomUUID(), `other-${randomUUID()}@example.invalid`]
+			[otherSubjectId, randomUUID(), `other-${randomUUID()}@example.invalid`],
+			[faultSubjectId, randomUUID(), `fault-${randomUUID()}@example.invalid`],
+			[redisFaultSubjectId, randomUUID(), `redis-fault-${randomUUID()}@example.invalid`]
 		]) {
 			await subjects.create({
 				id,
@@ -286,7 +297,9 @@ describe.skipIf(!databaseUrl || !redisUrl)("HAPI_STAGING application-link accept
 				result: "created"
 			}]
 		});
-		expect((await complete(fresh, transactionId, acceptedProof)).statusCode).toBe(400);
+		const replay = await complete(fresh, transactionId, acceptedProof);
+		expect(replay.statusCode).toBe(200);
+		expect(replay.json()).toMatchObject({ created: true, link: { externalAccountId: validAccountId } });
 
 		const replayTransaction = await start(fresh);
 		const replayTransactionId = replayTransaction.json().transactionId as string;
@@ -316,4 +329,167 @@ describe.skipIf(!databaseUrl || !redisUrl)("HAPI_STAGING application-link accept
 		expect(repeated.json().link.id).toBe(accepted.json().link.id);
 		expect((await subjects.findById(ownerSubjectId))?.oidcSubject).toBe(ownerOidcSubject);
 	});
+
+	it("survives process recreation after remote proof consumption", async () => {
+		const session = await sessions.establishSession({
+			identitySubjectId: faultSubjectId,
+			authenticationMethod: "HAPI_EMAIL"
+		});
+		const headers = {
+			cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}`,
+			[HAPI_CSRF_HEADER]: session.csrfToken
+		};
+		const started = await app.inject({
+			method: "POST",
+			url: "/account/application-links/start",
+			headers,
+			payload: { applicationId, clientId, consent: true }
+		});
+		expect(started.statusCode).toBe(200);
+		const transactionId = started.json().transactionId as string;
+		const transaction = await transactions.findById(transactionId);
+		if (!transaction) throw new Error("Expected crash-test transaction");
+		const accountId = `crash-recovery-${randomUUID()}`;
+		const proof = verifier.issue({
+			applicationId, clientId, externalAccountId: accountId,
+			audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
+			transactionId, nonce: transaction.nonce, proofId: randomUUID(),
+			issuedAt: now, expiresAt: now + 60_000
+		});
+		const proofHash = ownershipProofHash(proof);
+		const intent = await recovery.reserve({
+			transactionId,
+			identitySubjectId: faultSubjectId,
+			sessionId: session.session.id,
+			applicationId,
+			clientId,
+			nonce: transaction.nonce,
+			proofHash,
+			exchangeId: ownershipProofExchangeId(transactionId, proof),
+			status: "intent_created"
+		});
+		expect(intent?.proofHash).toBe(proofHash);
+		await recovery.markRemoteVerified(transactionId, proofHash);
+
+		const restartRedis = new IORedis(redisUrl!);
+		await restartRedis.ping();
+		const restartedTransactions = new ApplicationAccountLinkTransactionStore(restartRedis, () => now);
+		const restartedRecovery = new PostgresApplicationOwnershipProofRecovery(pool);
+		const restartedCeremony = new ApplicationAccountLinkCeremony(
+			links, restartedTransactions, verifier, () => now, restartedRecovery
+		);
+		const result = await restartedCeremony.complete({
+			identitySubjectId: faultSubjectId,
+			sessionId: session.session.id,
+			authenticationMethod: "HAPI_EMAIL",
+			transactionId,
+			ownershipProof: proof
+		});
+		expect(result.created).toBe(true);
+		expect(result.link.externalAccountId).toBe(accountId);
+		const count = await pool.query<{ count: string }>(
+			"SELECT count(*)::text AS count FROM application_account_links WHERE application_id=$1 AND external_account_id=$2",
+			[applicationId, accountId]
+		);
+		expect(count.rows[0].count).toBe("1");
+		const storedIntent = await pool.query<{ proof_hash: string; exchange_id: string }>(
+			"SELECT proof_hash,exchange_id FROM application_ownership_exchange_intents WHERE transaction_id=$1",
+			[transactionId]
+		);
+		expect(storedIntent.rows[0].proof_hash).toBe(proofHash);
+		expect(storedIntent.rows[0].proof_hash).not.toBe(proof);
+		await restartRedis.quit();
+	});
+
+	it("recovers from a real Redis interruption after canonical persistence", async () => {
+		const session = await sessions.establishSession({
+			identitySubjectId: redisFaultSubjectId,
+			authenticationMethod: "HAPI_EMAIL"
+		});
+		const headers = {
+			cookie: `${HAPI_SESSION_COOKIE}=${session.sessionToken}`,
+			[HAPI_CSRF_HEADER]: session.csrfToken
+		};
+		const interruptedLinks = {
+			isAuthorized: (...args: [string, string, string]) => links.isAuthorized(...args),
+			find: (...args: [string, string]) => links.find(...args),
+			reconcile: async (input: Parameters<typeof links.reconcile>[0]) => {
+				const result = await links.reconcile(input);
+				execFileSync("docker", ["stop", "hapi-c33-redis"]);
+				return result;
+			}
+		};
+		const interruptionTransactions = new ApplicationAccountLinkTransactionStore(redis, () => now);
+		const interruptionCeremony = new ApplicationAccountLinkCeremony(
+			interruptedLinks, interruptionTransactions, verifier, () => now,
+			new PostgresApplicationOwnershipProofRecovery(pool)
+		);
+		const interruptedApp = Fastify();
+		await registerAccountAuthenticationMethodRoutes(interruptedApp, {
+			sessions,
+			applicationAccountLinkCeremony: interruptionCeremony
+		});
+		await interruptedApp.ready();
+
+		const startResponse = await interruptedApp.inject({
+			method: "POST",
+			url: "/account/application-links/start",
+			headers,
+			payload: { applicationId, clientId, consent: true }
+		});
+		expect(startResponse.statusCode).toBe(200);
+		const transactionId = startResponse.json().transactionId as string;
+		const transaction = await interruptionTransactions.findById(transactionId);
+		if (!transaction) throw new Error("Expected interrupt-test transaction");
+		const accountId = `redis-recovery-${randomUUID()}`;
+		const proof = verifier.issue({
+			applicationId, clientId, externalAccountId: accountId,
+			audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE,
+			transactionId, nonce: transaction.nonce, proofId: randomUUID(),
+			issuedAt: now, expiresAt: now + 60_000
+		});
+
+		const failed = await interruptedApp.inject({
+			method: "POST",
+			url: "/account/application-links/complete",
+			headers,
+			payload: { transactionId, ownershipProof: proof }
+		});
+		expect(failed.statusCode).toBe(500);
+		expect((await links.find(applicationId, accountId))?.status).toBe("active");
+
+		execFileSync("docker", ["start", "hapi-c33-redis"]);
+		await new Promise(resolve => setTimeout(resolve, 250));
+		const restartedRedis = new IORedis(redisUrl!);
+		await restartedRedis.ping();
+		const restartedTransactions = new ApplicationAccountLinkTransactionStore(restartedRedis, () => now);
+		const restartedCeremony = new ApplicationAccountLinkCeremony(
+			links, restartedTransactions, verifier, () => now,
+			new PostgresApplicationOwnershipProofRecovery(pool)
+		);
+		const restartedApp = Fastify();
+		await registerAccountAuthenticationMethodRoutes(restartedApp, {
+			sessions,
+			applicationAccountLinkCeremony: restartedCeremony
+		});
+		await restartedApp.ready();
+
+		const retry = await restartedApp.inject({
+			method: "POST",
+			url: "/account/application-links/complete",
+			headers,
+			payload: { transactionId, ownershipProof: proof }
+		});
+		expect(retry.statusCode, retry.body).toBe(200);
+		expect(retry.json().link.externalAccountId).toBe(accountId);
+		const count = await pool.query<{ count: string }>(
+			"SELECT count(*)::text AS count FROM application_account_links WHERE application_id=$1 AND external_account_id=$2",
+			[applicationId, accountId]
+		);
+		expect(count.rows[0].count).toBe("1");
+
+		await restartedApp.close();
+		await interruptedApp.close();
+		await restartedRedis.quit();
+	}, 20_000);
 });
