@@ -13,6 +13,13 @@ browser-supplied claim. The active subject and the approved tenant, application,
 and client are rechecked before a proof exchange and an idempotent result. The
 atomic link insertion checks the same tenant relationship and locks the relevant
 registry rows; ownership-proof evidence is required for this scoped repository.
+After recovery-intent reservation, the production-scoped ceremony reacquires and
+holds shared PostgreSQL locks on the subject, application, tenant, and client
+through the bridge request. A revocation that commits before the lock is acquired
+prevents the exchange; a later revocation waits for the request to finish. The
+bridge transport has a 10-second timeout, so operators must account for the
+resulting temporary contention and possible retry after a transport or database
+failure.
 
 This allowlist limits the Elite+ ownership-proof ceremony, not other routes behind
 the global `HAPI_ACCOUNT_LINKING_API_ENABLED` flag or other OAuth functionality.

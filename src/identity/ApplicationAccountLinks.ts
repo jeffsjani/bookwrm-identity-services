@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { PostgresClient } from "./infrastructure/PostgresInfrastructure.js";
+import type { PostgresClient, TransactionRunner } from "./infrastructure/PostgresInfrastructure.js";
 import type { HapiSessionAuthenticationMethod } from "../models/HapiSession.js";
 
 export type ApplicationAccountLink = {
@@ -25,8 +25,12 @@ export type ReconcileApplicationLink = Pick<ApplicationAccountLink, "identitySub
 export class ApplicationAccountLinkConflict extends Error {
 	constructor() { super("Application account link conflicts with an existing association"); }
 }
+export class ApplicationAccountLinkUnauthorized extends Error {
+	constructor() { super("Account continuity authority is not active for this application"); }
+}
 export interface ApplicationAccountLinks {
 	isAuthorized(identitySubjectId: string, applicationId: string, clientId: string): Promise<boolean>;
+	withAuthorizationFence?<T>(identitySubjectId: string, applicationId: string, clientId: string, action: () => Promise<T>): Promise<T>;
 	find(applicationId: string, externalAccountId: string): Promise<ApplicationAccountLink | undefined>;
 	reconcile(input: ReconcileApplicationLink): Promise<{ link: ApplicationAccountLink; created: boolean }>;
 }
@@ -78,7 +82,25 @@ function fromRow(row: LinkRow): ApplicationAccountLink {
 export class PostgresApplicationAccountLinks implements ApplicationAccountLinks {
 	constructor(private readonly client: PostgresClient, private readonly scope?: {
 		tenantId: string; applicationId: string; clientId: string; allowedSubjectId: string;
-	}) {}
+	}, private readonly runTransaction?: TransactionRunner) {}
+	async withAuthorizationFence<T>(identitySubjectId: string, applicationId: string, clientId: string, action: () => Promise<T>): Promise<T> {
+		if (!this.scope) return action();
+		if (identitySubjectId !== this.scope.allowedSubjectId || applicationId !== this.scope.applicationId ||
+			clientId !== this.scope.clientId) throw new ApplicationAccountLinkUnauthorized();
+		if (!this.runTransaction) throw new Error("Scoped ownership exchange requires an authorization fence");
+		const tenantId = this.scope.tenantId;
+		return this.runTransaction(async transaction => {
+			const result = await transaction.query(`SELECT 1 FROM identity_subjects i
+				JOIN applications a ON a.id=$2
+				JOIN tenants t ON t.id=a.tenant_id
+				JOIN oidc_clients c ON c.application_id=a.id AND c.client_id=$3
+				WHERE i.id=$1 AND i.status='ACTIVE' AND a.status='active' AND t.status='active'
+					AND c.status='active' AND a.tenant_id=$4::uuid
+				FOR SHARE OF i,a,t,c`, [identitySubjectId, applicationId, clientId, tenantId]);
+			if (result.rows.length !== 1) throw new ApplicationAccountLinkUnauthorized();
+			return action();
+		});
+	}
 	async isAuthorized(identitySubjectId: string, applicationId: string, clientId: string) {
 		if (this.scope && (identitySubjectId !== this.scope.allowedSubjectId ||
 			applicationId !== this.scope.applicationId || clientId !== this.scope.clientId)) return false;

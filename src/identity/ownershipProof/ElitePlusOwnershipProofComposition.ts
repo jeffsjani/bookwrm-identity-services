@@ -5,7 +5,7 @@ import {
 		ApplicationAccountLinkTransactionStore
 } from "../ApplicationAccountLinkCeremony.js";
 import { PostgresApplicationAccountLinks } from "../ApplicationAccountLinks.js";
-import { getPostgresPool } from "../infrastructure/PostgresInfrastructure.js";
+import { getPostgresPool, withPostgresTransaction } from "../infrastructure/PostgresInfrastructure.js";
 import { PostgresApplicationOwnershipProofRecovery } from "../ApplicationOwnershipProofRecovery.js";
 import {
 		Base44OwnershipProofVerifier,
@@ -137,7 +137,7 @@ export function configureElitePlusOwnershipProof(
 			applicationId: registration.applicationId,
 			clientId: registration.clientId,
 			allowedSubjectId: registration.allowedSubjectId
-		}),
+		}, withPostgresTransaction),
 		new ApplicationAccountLinkTransactionStore(),
 		verifier,
 		Date.now,

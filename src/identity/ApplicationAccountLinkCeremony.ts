@@ -9,6 +9,7 @@ import {
 } from "./ApplicationOwnershipProofRecovery.js";
 import {
 		ApplicationAccountLinkConflict,
+		ApplicationAccountLinkUnauthorized,
 		type ApplicationAccountLink,
 		type ApplicationAccountLinks
 } from "./ApplicationAccountLinks.js";
@@ -338,14 +339,20 @@ export class ApplicationAccountLinkCeremony {
 
 				let proof: VerifiedApplicationOwnershipProof;
 				try {
-						proof = await this.verifier.verify(input.ownershipProof, {
+						const verify = () => this.verifier.verify(input.ownershipProof, {
 								applicationId: transaction.applicationId,
 								clientId: transaction.clientId,
 								transactionId: transaction.id,
 								nonce: transaction.nonce,
 								identitySubjectId: transaction.identitySubjectId
 						});
+						proof = this.links.withAuthorizationFence
+								? await this.links.withAuthorizationFence(transaction.identitySubjectId, transaction.applicationId, transaction.clientId, verify)
+								: await verify();
 				} catch (error) {
+						if (error instanceof ApplicationAccountLinkUnauthorized) {
+								throw new ApplicationAccountLinkError("APPLICATION_UNAUTHORIZED");
+						}
 						if (error instanceof ApplicationOwnershipProofRejected) {
 								throw new ApplicationAccountLinkError("PROOF_REJECTED");
 						}

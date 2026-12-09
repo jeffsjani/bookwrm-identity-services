@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PostgresApplicationAccountLinks } from "../src/identity/ApplicationAccountLinks.js";
-import { ApplicationAccountLinkCeremony, ApplicationAccountLinkTransactionStore } from "../src/identity/ApplicationAccountLinkCeremony.js";
-import type { PostgresClient } from "../src/identity/infrastructure/PostgresInfrastructure.js";
+import { ApplicationAccountLinkCeremony, ApplicationAccountLinkTransactionStore, APPLICATION_OWNERSHIP_PROOF_AUDIENCE } from "../src/identity/ApplicationAccountLinkCeremony.js";
+import { withPostgresTransaction, type PostgresClient } from "../src/identity/infrastructure/PostgresInfrastructure.js";
+import { InMemoryApplicationOwnershipProofRecovery } from "../src/identity/ApplicationOwnershipProofRecovery.js";
 import { ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID, ELITEPLUS_TENANT_ID } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { ensureOidcTestEnvironment } from "./oidcTestHarness.js";
 
@@ -98,6 +99,93 @@ describe.skipIf(!databaseUrl)("Elite+ scoped tenant and member isolation on disp
 			transactionId: transaction.id, ownershipProof: "synthetic-proof" })).rejects.toMatchObject({ code: "APPLICATION_UNAUTHORIZED" });
 		expect(verifier.verify).not.toHaveBeenCalled();
 		expect((await pool.query("SELECT count(*)::int AS count FROM application_account_links")).rows[0].count).toBe(0);
+	});
+
+	it("does not exchange when revocation commits during intent reservation", async () => {
+		const verifier = { verify: vi.fn(async () => { throw new Error("must not exchange"); }) };
+		const recovery = new InMemoryApplicationOwnershipProofRecovery();
+		const reserve = recovery.reserve.bind(recovery);
+		vi.spyOn(recovery, "reserve").mockImplementation(async input => {
+			const reserved = await reserve(input);
+			await pool.query("UPDATE applications SET tenant_id=$1 WHERE id=$2", [otherTenant, ELITEPLUS_APPLICATION_ID]);
+			return reserved;
+		});
+		const fenced = new PostgresApplicationAccountLinks(pool, scope, fn => withPostgresTransaction(fn, pool));
+		const ceremony = new ApplicationAccountLinkCeremony(fenced, new ApplicationAccountLinkTransactionStore(), verifier, Date.now, recovery);
+		const sessionId = randomUUID();
+		const transaction = await ceremony.start({ identitySubjectId: subject, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, consent: true });
+		await expect(ceremony.complete({ identitySubjectId: subject, sessionId, authenticationMethod: "HAPI_EMAIL",
+			transactionId: transaction.id, ownershipProof: "synthetic-proof" })).rejects.toMatchObject({ code: "APPLICATION_UNAUTHORIZED" });
+		expect(verifier.verify).not.toHaveBeenCalled();
+		expect((await pool.query("SELECT count(*)::int AS count FROM application_account_links")).rows[0].count).toBe(0);
+	});
+
+	it("fails closed if a scoped exchange has no transaction fence", async () => {
+		const verifier = { verify: vi.fn(async () => { throw new Error("must not exchange"); }) };
+		const ceremony = new ApplicationAccountLinkCeremony(links, new ApplicationAccountLinkTransactionStore(), verifier);
+		const sessionId = randomUUID();
+		const transaction = await ceremony.start({ identitySubjectId: subject, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, consent: true });
+		await expect(ceremony.complete({ identitySubjectId: subject, sessionId, authenticationMethod: "HAPI_EMAIL",
+			transactionId: transaction.id, ownershipProof: "synthetic-proof" })).rejects.toThrow("requires an authorization fence");
+		expect(verifier.verify).not.toHaveBeenCalled();
+	});
+
+	it("completes and retries an approved fenced exchange", async () => {
+		const fenced = new PostgresApplicationAccountLinks(pool, scope, fn => withPostgresTransaction(fn, pool));
+		const verifier = { verify: vi.fn(async (_proof, expected) => ({
+			applicationId: expected.applicationId, clientId: expected.clientId, externalAccountId: "synthetic-member",
+			audience: APPLICATION_OWNERSHIP_PROOF_AUDIENCE, transactionId: expected.transactionId, nonce: expected.nonce,
+			proofId: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 60_000
+		})) };
+		const ceremony = new ApplicationAccountLinkCeremony(fenced, new ApplicationAccountLinkTransactionStore(), verifier);
+		const sessionId = randomUUID();
+		const transaction = await ceremony.start({ identitySubjectId: subject, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, consent: true });
+		const input = { identitySubjectId: subject, sessionId, authenticationMethod: "HAPI_EMAIL" as const,
+			transactionId: transaction.id, ownershipProof: "synthetic-proof" };
+		const first = await ceremony.complete(input);
+		const retry = await ceremony.complete(input);
+		expect(first.created).toBe(true);
+		expect(retry.link.id).toBe(first.link.id);
+		expect(verifier.verify).toHaveBeenCalledTimes(1);
+		expect((await pool.query("SELECT count(*)::int AS count FROM application_account_links")).rows[0].count).toBe(1);
+	});
+
+	it("holds authorization locks until an in-flight exchange finishes", async () => {
+		let entered!: () => void;
+		let release!: () => void;
+		const enteredExchange = new Promise<void>(resolve => { entered = resolve; });
+		const releaseExchange = new Promise<void>(resolve => { release = resolve; });
+		const verifier = { verify: vi.fn(async () => {
+			entered();
+			await releaseExchange;
+			throw new Error("synthetic exchange stopped");
+		}) };
+		const fenced = new PostgresApplicationAccountLinks(pool, scope, fn => withPostgresTransaction(fn, pool));
+		const ceremony = new ApplicationAccountLinkCeremony(fenced, new ApplicationAccountLinkTransactionStore(), verifier);
+		const sessionId = randomUUID();
+		const transaction = await ceremony.start({ identitySubjectId: subject, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, consent: true });
+		const completion = ceremony.complete({ identitySubjectId: subject, sessionId, authenticationMethod: "HAPI_EMAIL",
+			transactionId: transaction.id, ownershipProof: "synthetic-proof" });
+		const rejected = expect(completion).rejects.toThrow("synthetic exchange stopped");
+		const writer = await pool.connect();
+		try {
+			await enteredExchange;
+			await writer.query("BEGIN");
+			await writer.query("SET LOCAL lock_timeout = '150ms'");
+			await expect(writer.query("UPDATE tenants SET status='suspended' WHERE id=$1", [ELITEPLUS_TENANT_ID]))
+				.rejects.toMatchObject({ code: "55P03" });
+			await writer.query("ROLLBACK");
+		} finally {
+			release();
+			await rejected;
+			writer.release();
+		}
+		await pool.query("UPDATE tenants SET status='suspended' WHERE id=$1", [ELITEPLUS_TENANT_ID]);
+		expect(await fenced.isAuthorized(subject, ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID)).toBe(false);
 	});
 
 	it("creates one link under concurrent approved reconciliations and returns the same link on retry", async () => {
