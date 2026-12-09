@@ -541,6 +541,37 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		expect(response.json().error).toBe("ownership_proof_service_unavailable");
 	});
 
+	it("refuses an unknown-expiry retry after a transport failure", async () => {
+		const f = await fixture();
+		const transaction = (await start(f)).json();
+		const stored = await f.transactions.findById(transaction.transactionId);
+		const proof = f.bridge.issue({ userId: OWNER_ID }, stored!);
+		f.bridge.failTransport = true;
+		expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(503);
+		f.bridge.failTransport = false;
+		const retry = await complete(f, transaction.transactionId, proof);
+		expect(retry.statusCode).toBe(400);
+		expect(f.bridge.calls).toHaveLength(0);
+	});
+
+	it("refuses a retry after the verified proof expiration without another exchange", async () => {
+		const baseLinks = new InMemoryApplicationAccountLinks(async () => true);
+		const links: ApplicationAccountLinks = {
+			isAuthorized: (...args) => baseLinks.isAuthorized(...args),
+			find: (...args) => baseLinks.find(...args),
+			reconcile: async () => { throw new Error("synthetic persistence interruption"); }
+		};
+		const f = await fixture({ links });
+		const transaction = (await start(f)).json();
+		const stored = await f.transactions.findById(transaction.transactionId);
+		const proof = f.bridge.issue({ userId: OWNER_ID }, stored!);
+		expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(500);
+		expect(f.bridge.calls).toHaveLength(1);
+		f.advance(120_001);
+		expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(400);
+		expect(f.bridge.calls).toHaveLength(1);
+	});
+
 	it("retries safely after exchange when canonical persistence initially fails", async () => {
 		const baseLinks = new InMemoryApplicationAccountLinks(async (identitySubjectId, applicationId, clientId) =>
 			identitySubjectId.length > 0 && applicationId === APPLICATION_ID && clientId === ELITEPLUS_CLIENT_ID);

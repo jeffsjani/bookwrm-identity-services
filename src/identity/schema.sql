@@ -208,6 +208,10 @@ CREATE TABLE IF NOT EXISTS application_ownership_exchange_intents (
 	updated_at TIMESTAMPTZ NOT NULL,
 	UNIQUE(transaction_id, proof_hash)
 );
+ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS transaction_created_at TIMESTAMPTZ;
+ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS transaction_expires_at TIMESTAMPTZ;
+ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS exchange_started_at TIMESTAMPTZ;
+ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS proof_expires_at TIMESTAMPTZ;
 
 -- Legacy writes retain their original API and atomically satisfy the new uniqueness rules.
 CREATE OR REPLACE FUNCTION mirror_bookwrm_account_link() RETURNS trigger LANGUAGE plpgsql AS $$

@@ -139,27 +139,46 @@ export type TransactionRunner = <T>(fn: (client: PostgresClient) => Promise<T>) 
 
 export async function withPostgresTransaction<T>(
 		fn: (client: PostgresClient) => Promise<T>,
-		transactionPool?: pg.Pool
+		transactionPool?: pg.Pool,
+		limits?: { acquisitionTimeoutMs: number; queryTimeoutMs: number }
 ): Promise<T> {
 		if (!transactionPool) {
 				getPostgresPool();
 				transactionPool = pool as pg.Pool;
 		}
-		const client = await transactionPool.connect();
+		const connection = transactionPool.connect();
+		const client = limits ? await new Promise<pg.PoolClient>((resolve, reject) => {
+				let timedOut = false;
+				const timer = setTimeout(() => {
+						timedOut = true;
+						reject(new Error("PostgreSQL connection acquisition timed out"));
+				}, limits.acquisitionTimeoutMs);
+				connection.then(value => {
+						if (timedOut) value.release();
+						else { clearTimeout(timer); resolve(value); }
+				}, error => { clearTimeout(timer); if (!timedOut) reject(error); });
+		}) : await connection;
+		const query = async <R extends Record<string, unknown> = Record<string, unknown>>(text: string, values?: unknown[]) => {
+				if (!limits) return client.query<R>(text, values);
+				const config = { text, values, query_timeout: limits.queryTimeoutMs };
+				return client.query<R>(config);
+		};
+		const transaction: PostgresClient = { query };
+		let discard = false;
 		try {
-				await client.query("BEGIN");
-				const result = await fn(client);
-				await client.query("COMMIT");
+				await query("BEGIN");
+				const result = await fn(transaction);
+				await query("COMMIT");
 				return result;
 		} catch (error) {
 				try {
-						await client.query("ROLLBACK");
+						await query("ROLLBACK");
 				} catch {
-						// The original error is the meaningful one; a failed ROLLBACK means the connection is gone.
+						discard = true;
 				}
 				throw error;
 		} finally {
-				client.release();
+				client.release(discard);
 		}
 }
 

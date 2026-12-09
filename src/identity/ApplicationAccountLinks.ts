@@ -90,6 +90,8 @@ export class PostgresApplicationAccountLinks implements ApplicationAccountLinks 
 		if (!this.runTransaction) throw new Error("Scoped ownership exchange requires an authorization fence");
 		const tenantId = this.scope.tenantId;
 		return this.runTransaction(async transaction => {
+			await transaction.query("SET LOCAL lock_timeout = '2s'");
+			await transaction.query("SET LOCAL statement_timeout = '4s'");
 			const result = await transaction.query(`SELECT 1 FROM identity_subjects i
 				JOIN applications a ON a.id=$2
 				JOIN tenants t ON t.id=a.tenant_id

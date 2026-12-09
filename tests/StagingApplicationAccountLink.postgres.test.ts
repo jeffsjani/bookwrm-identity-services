@@ -366,10 +366,12 @@ describe.skipIf(!databaseUrl || !redisUrl)("HAPI_STAGING application-link accept
 			nonce: transaction.nonce,
 			proofHash,
 			exchangeId: ownershipProofExchangeId(transactionId, proof),
-			status: "intent_created"
+			status: "intent_created",
+			createdAt: transaction.createdAt,
+			expiresAt: transaction.expiresAt
 		});
 		expect(intent?.proofHash).toBe(proofHash);
-		await recovery.markRemoteVerified(transactionId, proofHash);
+		await recovery.markRemoteVerified(transactionId, proofHash, now + 60_000);
 
 		const restartRedis = new IORedis(redisUrl!);
 		await restartRedis.ping();

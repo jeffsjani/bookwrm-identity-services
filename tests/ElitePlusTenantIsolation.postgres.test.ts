@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { PostgresApplicationAccountLinks } from "../src/identity/ApplicationAccountLinks.js";
 import { ApplicationAccountLinkCeremony, ApplicationAccountLinkTransactionStore, APPLICATION_OWNERSHIP_PROOF_AUDIENCE } from "../src/identity/ApplicationAccountLinkCeremony.js";
 import { withPostgresTransaction, type PostgresClient } from "../src/identity/infrastructure/PostgresInfrastructure.js";
-import { InMemoryApplicationOwnershipProofRecovery } from "../src/identity/ApplicationOwnershipProofRecovery.js";
+import { InMemoryApplicationOwnershipProofRecovery, PostgresApplicationOwnershipProofRecovery } from "../src/identity/ApplicationOwnershipProofRecovery.js";
 import { ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID, ELITEPLUS_TENANT_ID } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { ensureOidcTestEnvironment } from "./oidcTestHarness.js";
 
@@ -86,6 +86,78 @@ describe.skipIf(!databaseUrl)("Elite+ scoped tenant and member isolation on disp
 		await expect(links.reconcile({ ...link, evidence: { ...evidence, authority: "OIDC_CONTINUITY" } })).rejects.toThrow("ownership proof");
 		await expect(links.reconcile({ ...link, identitySubjectId: otherSubject })).rejects.toThrow("authority");
 		expect((await pool.query("SELECT count(*)::int AS count FROM application_account_links")).rows[0].count).toBe(0);
+	});
+
+	it("preserves the original transaction expiry in durable recovery", async () => {
+		const now = Date.now();
+		const recovery = new PostgresApplicationOwnershipProofRecovery(pool);
+		const input = { transactionId: randomUUID(), identitySubjectId: subject, sessionId: randomUUID(),
+			applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, nonce: "synthetic",
+			proofHash: randomUUID(), exchangeId: "synthetic", status: "intent_created" as const,
+			createdAt: now - 240_000, expiresAt: now + 60_000 };
+		expect(await recovery.reserve(input)).not.toBeNull();
+		expect(await recovery.find(input.transactionId, input.proofHash)).toMatchObject({
+			createdAt: input.createdAt, expiresAt: input.expiresAt
+		});
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now)).toBe(true);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now)).toBe(false);
+		await recovery.markRemoteVerified(input.transactionId, input.proofHash, now + 5_000);
+		await recovery.markRemoteVerified(input.transactionId, input.proofHash, now + 10_000);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now + 4_999)).toBe(true);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now + 5_000)).toBe(false);
+	});
+
+	it("refuses legacy recovery intents without original transaction timestamps", async () => {
+		const now = Date.now();
+		const input = { transactionId: randomUUID(), identitySubjectId: subject, sessionId: randomUUID(),
+			applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, nonce: "synthetic",
+			proofHash: randomUUID(), exchangeId: "synthetic", status: "intent_created" as const,
+			createdAt: now, expiresAt: now + 60_000 };
+		await pool.query(`INSERT INTO application_ownership_exchange_intents
+			(id,transaction_id,identity_subject_id,session_id,application_id,client_id,nonce,proof_hash,exchange_id,status,created_at,expires_at,updated_at)
+			VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,'intent_created',now(),now()+interval '5 minutes',now())`,
+			[input.transactionId, subject, input.sessionId, ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID, input.nonce, input.proofHash, input.exchangeId]);
+		const recovery = new PostgresApplicationOwnershipProofRecovery(pool);
+		expect(await recovery.find(input.transactionId, input.proofHash)).toBeNull();
+		expect(await recovery.reserve(input)).toBeNull();
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now)).toBe(false);
+	});
+
+	it("refuses a known expired proof even without an attempt marker", async () => {
+		const now = Date.now();
+		const recovery = new PostgresApplicationOwnershipProofRecovery(pool);
+		const input = { transactionId: randomUUID(), identitySubjectId: subject, sessionId: randomUUID(),
+			applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, nonce: "synthetic",
+			proofHash: randomUUID(), exchangeId: "synthetic", status: "intent_created" as const,
+			createdAt: now, expiresAt: now + 60_000 };
+		await recovery.reserve(input);
+		await recovery.markRemoteVerified(input.transactionId, input.proofHash, now + 5_000);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now + 5_000)).toBe(false);
+	});
+
+	it("bounds connection acquisition and releases a late checkout", async () => {
+		const limited = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${schema}` });
+		const held = await limited.connect();
+		try {
+			await expect(withPostgresTransaction(async () => true, limited,
+				{ acquisitionTimeoutMs: 100, queryTimeoutMs: 500 })).rejects.toThrow("connection acquisition timed out");
+		} finally { held.release(); }
+		try { expect((await limited.query("SELECT 1 AS value")).rows[0].value).toBe(1); }
+		finally { await limited.end(); }
+	});
+
+	it("bounds a stalled statement and discards an unusable transaction connection", async () => {
+		const blocker = await pool.connect();
+		try {
+			await blocker.query("SELECT pg_advisory_lock(742318)");
+			await expect(withPostgresTransaction(async client => {
+				await client.query("SELECT pg_advisory_xact_lock(742318)");
+			}, pool, { acquisitionTimeoutMs: 1000, queryTimeoutMs: 100 })).rejects.toThrow("Query read timeout");
+		} finally {
+			await blocker.query("SELECT pg_advisory_unlock(742318)");
+			blocker.release();
+		}
+		expect((await pool.query("SELECT 1 AS value")).rows[0].value).toBe(1);
 	});
 
 	it("refuses proof exchange when the application is reassigned after issuance", async () => {
@@ -186,6 +258,25 @@ describe.skipIf(!databaseUrl)("Elite+ scoped tenant and member isolation on disp
 		}
 		await pool.query("UPDATE tenants SET status='suspended' WHERE id=$1", [ELITEPLUS_TENANT_ID]);
 		expect(await fenced.isAuthorized(subject, ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID)).toBe(false);
+	});
+
+	it("times out a blocked authorization fence without calling the bridge", async () => {
+		const verifier = { verify: vi.fn(async () => { throw new Error("must not exchange"); }) };
+		const fenced = new PostgresApplicationAccountLinks(pool, scope, fn => withPostgresTransaction(fn, pool,
+			{ acquisitionTimeoutMs: 2000, queryTimeoutMs: 5000 }));
+		const ceremony = new ApplicationAccountLinkCeremony(fenced, new ApplicationAccountLinkTransactionStore(), verifier);
+		const sessionId = randomUUID();
+		const transaction = await ceremony.start({ identitySubjectId: subject, sessionId,
+			authenticationMethod: "HAPI_EMAIL", applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, consent: true });
+		const blocker = await pool.connect();
+		try {
+			await blocker.query("BEGIN");
+			await blocker.query("UPDATE tenants SET status='suspended' WHERE id=$1", [ELITEPLUS_TENANT_ID]);
+			await expect(ceremony.complete({ identitySubjectId: subject, sessionId, authenticationMethod: "HAPI_EMAIL",
+				transactionId: transaction.id, ownershipProof: "synthetic-proof" })).rejects.toMatchObject({ code: "55P03" });
+			expect(verifier.verify).not.toHaveBeenCalled();
+		} finally { await blocker.query("ROLLBACK"); blocker.release(); }
+		expect(await fenced.isAuthorized(subject, ELITEPLUS_APPLICATION_ID, ELITEPLUS_CLIENT_ID)).toBe(true);
 	});
 
 	it("creates one link under concurrent approved reconciliations and returns the same link on retry", async () => {

@@ -137,7 +137,7 @@ export function configureElitePlusOwnershipProof(
 			applicationId: registration.applicationId,
 			clientId: registration.clientId,
 			allowedSubjectId: registration.allowedSubjectId
-		}, withPostgresTransaction),
+		}, fn => withPostgresTransaction(fn, undefined, { acquisitionTimeoutMs: 2000, queryTimeoutMs: 5000 })),
 		new ApplicationAccountLinkTransactionStore(),
 		verifier,
 		Date.now,

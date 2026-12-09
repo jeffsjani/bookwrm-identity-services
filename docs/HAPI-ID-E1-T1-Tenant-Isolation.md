@@ -19,7 +19,17 @@ through the bridge request. A revocation that commits before the lock is acquire
 prevents the exchange; a later revocation waits for the request to finish. The
 bridge transport has a 10-second timeout, so operators must account for the
 resulting temporary contention and possible retry after a transport or database
-failure.
+failure. Fence connection acquisition and lock waits are limited to two seconds;
+database statements have a four-second server limit and a five-second client
+query limit.
+
+Recovery stores the original transaction timestamps in additive database columns.
+Older intents without those timestamps cannot be recovered. The first exchange
+may be attempted without knowing the proof expiry; if it fails before a signed
+expiry is received, the same proof is not retried. Start a new transaction and
+obtain a new proof instead. Once a signed expiry is known, retries are refused at
+or after that expiry. This deliberately favors fail-closed behavior over retrying
+an ambiguously consumed proof with an unknown lifetime.
 
 This allowlist limits the Elite+ ownership-proof ceremony, not other routes behind
 the global `HAPI_ACCOUNT_LINKING_API_ENABLED` flag or other OAuth functionality.

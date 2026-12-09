@@ -294,8 +294,11 @@ export class ApplicationAccountLinkCeremony {
 						const proofHash = ownershipProofHash(input.ownershipProof);
 						const intent = await this.recovery.find(input.transactionId, proofHash);
 						if (intent) {
-								const createdAt = intent.createdAt ?? this.clock() - APPLICATION_ACCOUNT_LINK_TTL_MS;
-								const expiresAt = intent.expiresAt ?? createdAt + APPLICATION_ACCOUNT_LINK_TTL_MS;
+								const createdAt = intent.createdAt;
+								const expiresAt = intent.expiresAt;
+								if (createdAt === undefined || expiresAt === undefined) {
+										throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
+								}
 								const restored: ApplicationAccountLinkTransaction = {
 										version: 1,
 										id: intent.transactionId,
@@ -322,6 +325,7 @@ export class ApplicationAccountLinkCeremony {
 
 				const proofHash = ownershipProofHash(input.ownershipProof);
 				const exchangeId = ownershipProofExchangeId(transaction.id, input.ownershipProof);
+				let knownProofExpiresAt: number | undefined;
 				if (this.recovery) {
 						const reserved = await this.recovery.reserve({
 								transactionId: transaction.id,
@@ -332,20 +336,31 @@ export class ApplicationAccountLinkCeremony {
 								nonce: transaction.nonce,
 								proofHash,
 								exchangeId,
-								status: "intent_created"
+								status: "intent_created",
+								createdAt: transaction.createdAt,
+								expiresAt: transaction.expiresAt
 						});
 						if (!reserved) throw new ApplicationAccountLinkError("PROOF_REJECTED");
+						knownProofExpiresAt = reserved.proofExpiresAt;
+						if (!await this.recovery.claimExchange(transaction.id, proofHash, this.clock())) {
+								throw new ApplicationAccountLinkError("PROOF_REJECTED");
+						}
 				}
 
 				let proof: VerifiedApplicationOwnershipProof;
 				try {
-						const verify = () => this.verifier.verify(input.ownershipProof, {
+						const verify = () => {
+								if (transaction.expiresAt <= this.clock() || (knownProofExpiresAt !== undefined && knownProofExpiresAt <= this.clock())) {
+										throw new ApplicationAccountLinkError("PROOF_REJECTED");
+								}
+								return this.verifier.verify(input.ownershipProof, {
 								applicationId: transaction.applicationId,
 								clientId: transaction.clientId,
 								transactionId: transaction.id,
 								nonce: transaction.nonce,
 								identitySubjectId: transaction.identitySubjectId
-						});
+								});
+						};
 						proof = this.links.withAuthorizationFence
 								? await this.links.withAuthorizationFence(transaction.identitySubjectId, transaction.applicationId, transaction.clientId, verify)
 								: await verify();
@@ -363,7 +378,7 @@ export class ApplicationAccountLinkCeremony {
 						throw new ApplicationAccountLinkError("PROOF_REJECTED");
 				}
 				if (this.recovery) {
-						await this.recovery.markRemoteVerified(transaction.id, proofHash);
+						await this.recovery.markRemoteVerified(transaction.id, proofHash, proof.expiresAt);
 				}
 				if (!await this.transactions.reserveProof(transaction.id, transaction.applicationId, proof.proofId)) {
 						const priorCompletion = await this.completedResult(input);
