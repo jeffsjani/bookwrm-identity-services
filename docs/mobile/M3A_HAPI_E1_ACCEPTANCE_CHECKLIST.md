@@ -73,7 +73,7 @@
 | 5.2 | Set the test member to `rejected` | — |
 | 5.3 | Exchange | `403 MEMBER_INELIGIBLE` |
 | 5.4 | Confirm the proof was **not** consumed | `status:"issued"` |
-| 5.5 | Restore `approved`, exchange again with a **fresh header nonce** and the same `exchange_id` | `200` (the withdrawal did not burn the proof) |
+| 5.5 | Restore `approved`; start a **new HAPI transaction** and issue a **new proof** before exchanging | `200`. The unsigned rejection provides HAPI no trusted expiry or proof of non-consumption, so HAPI will not retry the original proof. A same-proof Base44-only retry requires a separately approved exception and must not weaken HAPI's fail-closed policy. |
 | 5.6 | Confirm no entitlement or link exists for the member | none |
 
 ## 6. Idempotent retry — read this before executing

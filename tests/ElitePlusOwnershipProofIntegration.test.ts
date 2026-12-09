@@ -74,6 +74,7 @@ class SyntheticBase44Bridge {
 	private readonly seenNonces = new Set<string>();
 	private readonly consumed = new Map<string, string>();
 	failTransport = false;
+	failAfterConsume = false;
 	badResponseSignature = false;
 	responseSubjectOverride?: string;
 	responseIssuerOverride?: string;
@@ -136,6 +137,7 @@ class SyntheticBase44Bridge {
 		const consumedBy = this.consumed.get(request.proof_code);
 		if (consumedBy && consumedBy !== exchangeId) return this.reject(409);
 		this.consumed.set(request.proof_code, exchangeId);
+		if (this.failAfterConsume) throw new Error("synthetic response lost after consumption");
 
 		const claims: OwnershipExchangeResponseBody = {
 			version: 1,
@@ -552,6 +554,66 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		const retry = await complete(f, transaction.transactionId, proof);
 		expect(retry.statusCode).toBe(400);
 		expect(f.bridge.calls).toHaveLength(0);
+	});
+
+	it("requires a fresh transaction and proof after an unsigned eligibility rejection", async () => {
+		const f = await fixture();
+		try {
+			const transaction = (await start(f)).json();
+			const stored = await f.transactions.findById(transaction.transactionId);
+			const proof = f.bridge.issue({ userId: OWNER_ID }, stored!);
+			f.bridge.members.get(OWNER_ID)!.status = "suspended";
+			expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(400);
+			f.bridge.members.get(OWNER_ID)!.status = "active";
+			expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(400);
+			expect(f.bridge.calls).toHaveLength(1);
+			expect(await f.registryLinks.find(APPLICATION_ID, OWNER_ID)).toBeUndefined();
+
+			const replacement = (await start(f)).json();
+			const replacementStored = await f.transactions.findById(replacement.transactionId);
+			const replacementProof = f.bridge.issue({ userId: OWNER_ID }, replacementStored!);
+			expect((await complete(f, replacement.transactionId, replacementProof)).statusCode).toBe(200);
+			expect(f.bridge.calls).toHaveLength(2);
+		} finally { await f.app.close(); }
+	});
+
+	it("refuses an ambiguous retry after the remote proof was consumed but the response was lost", async () => {
+		const f = await fixture();
+		try {
+			const transaction = (await start(f)).json();
+			const stored = await f.transactions.findById(transaction.transactionId);
+			const proof = f.bridge.issue({ userId: OWNER_ID }, stored!);
+			f.bridge.failAfterConsume = true;
+			expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(503);
+			f.bridge.failAfterConsume = false;
+			expect((await complete(f, transaction.transactionId, proof)).statusCode).toBe(400);
+			expect(f.bridge.calls).toHaveLength(1);
+			expect(await f.registryLinks.find(APPLICATION_ID, OWNER_ID)).toBeUndefined();
+		} finally { await f.app.close(); }
+
+		const baseLinks = new InMemoryApplicationAccountLinks(async () => true);
+		let failPersistence = true;
+		const links: ApplicationAccountLinks = {
+			isAuthorized: (...args) => baseLinks.isAuthorized(...args),
+			find: (...args) => baseLinks.find(...args),
+			reconcile: async input => {
+				if (failPersistence) { failPersistence = false; throw new Error("synthetic persistence failure"); }
+				return baseLinks.reconcile(input);
+			}
+		};
+		const previouslyVerified = await fixture({ links });
+		try {
+			const transaction = (await start(previouslyVerified)).json();
+			const stored = await previouslyVerified.transactions.findById(transaction.transactionId);
+			const proof = previouslyVerified.bridge.issue({ userId: OWNER_ID }, stored!);
+			expect((await complete(previouslyVerified, transaction.transactionId, proof)).statusCode).toBe(500);
+			previouslyVerified.bridge.failAfterConsume = true;
+			expect((await complete(previouslyVerified, transaction.transactionId, proof)).statusCode).toBe(503);
+			previouslyVerified.bridge.failAfterConsume = false;
+			expect((await complete(previouslyVerified, transaction.transactionId, proof)).statusCode).toBe(400);
+			expect(previouslyVerified.bridge.calls).toHaveLength(2);
+			expect(await baseLinks.find(APPLICATION_ID, OWNER_ID)).toBeUndefined();
+		} finally { await previouslyVerified.app.close(); }
 	});
 
 	it("refuses a retry after the verified proof expiration without another exchange", async () => {

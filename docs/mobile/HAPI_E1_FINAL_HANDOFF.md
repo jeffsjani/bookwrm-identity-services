@@ -313,6 +313,11 @@ Compact gate for a single designated test member. Full procedure: `docs/mobile/M
 | 15 | `GET` the exchange endpoint | `400 INVALID_REQUEST` |
 | 16 | Post-run: links created / entitlements granted / roles changed | **0 / 0 / 0** |
 
+For check 10, the stated same-proof retry describes Base44 endpoint behavior. HAPI
+does not retry the original proof after the unsigned rejection without trusted
+non-consumption and expiry evidence; after approval is restored, use a new HAPI
+transaction and a new proof as specified in checklist step 5.5.
+
 Passing 1–16 with a clean post-run state is the exit criterion. **Configuration alone is not activation**, and no check here creates an identity link — HAPI reconcile remains the sole authority.
 
 ---

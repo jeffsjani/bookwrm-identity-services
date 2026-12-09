@@ -59,6 +59,7 @@ export class InMemoryApplicationOwnershipProofRecovery implements ApplicationOwn
 			(intent.proofExpiresAt !== undefined && intent.proofExpiresAt <= now) ||
 			(intent.exchangeStarted && intent.proofExpiresAt === undefined)) return false;
 		intent.exchangeStarted = true;
+		intent.proofExpiresAt = undefined;
 		return true;
 	}
 
@@ -115,7 +116,7 @@ export class PostgresApplicationOwnershipProofRecovery implements ApplicationOwn
 
 	async claimExchange(transactionId: string, proofHash: string, now: number): Promise<boolean> {
 		const result = await this.client.query(`UPDATE application_ownership_exchange_intents
-			SET exchange_started_at=COALESCE(exchange_started_at,$3),updated_at=NOW()
+			SET exchange_started_at=COALESCE(exchange_started_at,$3),proof_expires_at=NULL,updated_at=NOW()
 			WHERE transaction_id=$1 AND proof_hash=$2 AND transaction_expires_at > $3
 				AND (proof_expires_at IS NULL OR proof_expires_at > $3)
 				AND (exchange_started_at IS NULL OR proof_expires_at IS NOT NULL)

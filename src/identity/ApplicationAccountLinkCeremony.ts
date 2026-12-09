@@ -378,7 +378,8 @@ export class ApplicationAccountLinkCeremony {
 						throw new ApplicationAccountLinkError("PROOF_REJECTED");
 				}
 				if (this.recovery) {
-						await this.recovery.markRemoteVerified(transaction.id, proofHash, proof.expiresAt);
+						await this.recovery.markRemoteVerified(transaction.id, proofHash,
+								Math.min(knownProofExpiresAt ?? proof.expiresAt, proof.expiresAt));
 				}
 				if (!await this.transactions.reserveProof(transaction.id, transaction.applicationId, proof.proofId)) {
 						const priorCompletion = await this.completedResult(input);

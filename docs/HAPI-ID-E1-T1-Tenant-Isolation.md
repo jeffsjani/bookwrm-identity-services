@@ -30,6 +30,8 @@ expiry is received, the same proof is not retried. Start a new transaction and
 obtain a new proof instead. Once a signed expiry is known, retries are refused at
 or after that expiry. This deliberately favors fail-closed behavior over retrying
 an ambiguously consumed proof with an unknown lifetime.
+Each outbound retry consumes its prior verified retry authorization; another
+retry requires a new verified response and cannot extend the prior signed expiry.
 
 This allowlist limits the Elite+ ownership-proof ceremony, not other routes behind
 the global `HAPI_ACCOUNT_LINKING_API_ENABLED` flag or other OAuth functionality.

@@ -135,6 +135,22 @@ describe.skipIf(!databaseUrl)("Elite+ scoped tenant and member isolation on disp
 		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now + 5_000)).toBe(false);
 	});
 
+	it("allows only one concurrent retry per verified response", async () => {
+		const now = Date.now();
+		const recovery = new PostgresApplicationOwnershipProofRecovery(pool);
+		const input = { transactionId: randomUUID(), identitySubjectId: subject, sessionId: randomUUID(),
+			applicationId: ELITEPLUS_APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID, nonce: "synthetic",
+			proofHash: randomUUID(), exchangeId: "synthetic", status: "intent_created" as const,
+			createdAt: now, expiresAt: now + 60_000 };
+		await recovery.reserve(input);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now)).toBe(true);
+		await recovery.markRemoteVerified(input.transactionId, input.proofHash, now + 30_000);
+		const claims = await Promise.all(Array.from({ length: 8 }, () =>
+			recovery.claimExchange(input.transactionId, input.proofHash, now + 1_000)));
+		expect(claims.filter(Boolean)).toHaveLength(1);
+		expect(await recovery.claimExchange(input.transactionId, input.proofHash, now + 2_000)).toBe(false);
+	});
+
 	it("bounds connection acquisition and releases a late checkout", async () => {
 		const limited = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${schema}` });
 		const held = await limited.connect();
