@@ -14,12 +14,15 @@ import {
 } from "./Base44OwnershipProofBridge.js";
 
 export const ELITEPLUS_CLIENT_ID = "eliteplus-web";
+export const ELITEPLUS_TENANT_ID = "e550fc5d-bde2-4ce5-9b0b-a085ce0b4209";
+export const ELITEPLUS_APPLICATION_ID = "3e30e60d-b8c8-4b02-ab22-978f9785c0fc";
 export const ELITEPLUS_RESPONSE_ISSUER = "base44:6a89a92c780c9ffa5ba886bc";
 export const ELITEPLUS_EXCHANGE_URL =
 		"https://waves-elite-sync.base44.app/functions/hapiOwnershipProofExchange";
 
 const REQUIRED_CONFIGURATION = [
 		"HAPI_ELITEPLUS_APPLICATION_ID",
+		"HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID",
 		"HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID",
 		"HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET",
 		"HAPI_ELITEPLUS_RESPONSE_ISSUER"
@@ -66,7 +69,7 @@ function createTransport(url: string): BridgeTransport {
 	};
 }
 
-function readRegistration(): OwnershipExchangeRegistration | undefined {
+function readRegistration(): (OwnershipExchangeRegistration & { allowedSubjectId: string }) | undefined {
 	const nextConfigured = NEXT_KEY_CONFIGURATION.filter(key => Boolean(configuration.get(key)?.trim()));
 	if (nextConfigured.length) {
 		throw new Error("Elite+ bridge NEXT keys are not supported until explicit key-ID mappings are approved on both systems");
@@ -81,9 +84,13 @@ function readRegistration(): OwnershipExchangeRegistration | undefined {
 		throw new Error(`Incomplete Elite+ ownership bridge configuration: ${missing.join(", ")}`);
 	}
 
-	const applicationId = configuration.require("HAPI_ELITEPLUS_APPLICATION_ID").trim();
-	if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(applicationId)) {
-		throw new Error("HAPI_ELITEPLUS_APPLICATION_ID must be the verified application UUID");
+	const applicationId = configuration.require("HAPI_ELITEPLUS_APPLICATION_ID").trim().toLowerCase();
+	if (applicationId !== ELITEPLUS_APPLICATION_ID) {
+		throw new Error("HAPI_ELITEPLUS_APPLICATION_ID must match the approved Elite+ application UUID");
+	}
+	const allowedSubjectId = configuration.require("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID").trim().toLowerCase();
+	if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(allowedSubjectId)) {
+		throw new Error("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID must be one HAPI identity subject UUID");
 	}
 
 	const keyId = configuration.require("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID").trim();
@@ -105,6 +112,7 @@ function readRegistration(): OwnershipExchangeRegistration | undefined {
 
 	return {
 		applicationId,
+		allowedSubjectId,
 		clientId: ELITEPLUS_CLIENT_ID,
 		responseIssuer,
 		keys: [{ keyId, secret }]
@@ -124,7 +132,12 @@ export function configureElitePlusOwnershipProof(
 	);
 	const pool = getPostgresPool();
 	return new ApplicationAccountLinkCeremony(
-		new PostgresApplicationAccountLinks(pool),
+		new PostgresApplicationAccountLinks(pool, {
+			tenantId: ELITEPLUS_TENANT_ID,
+			applicationId: registration.applicationId,
+			clientId: registration.clientId,
+			allowedSubjectId: registration.allowedSubjectId
+		}),
 		new ApplicationAccountLinkTransactionStore(),
 		verifier,
 		Date.now,

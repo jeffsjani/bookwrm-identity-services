@@ -315,6 +315,9 @@ export class ApplicationAccountLinkCeremony {
 						transaction.sessionId !== input.sessionId || !transaction.consentGiven) {
 						throw new ApplicationAccountLinkError("INVALID_TRANSACTION");
 				}
+				if (!await this.links.isAuthorized(transaction.identitySubjectId, transaction.applicationId, transaction.clientId)) {
+						throw new ApplicationAccountLinkError("APPLICATION_UNAUTHORIZED");
+				}
 
 				const proofHash = ownershipProofHash(input.ownershipProof);
 				const exchangeId = ownershipProofExchangeId(transaction.id, input.ownershipProof);
@@ -408,6 +411,10 @@ export class ApplicationAccountLinkCeremony {
 				if (!completed || completed.transaction.identitySubjectId !== input.identitySubjectId ||
 						completed.transaction.sessionId !== input.sessionId ||
 						digest(input.ownershipProof) !== completed.proofHash) return null;
+				if (!await this.links.isAuthorized(completed.transaction.identitySubjectId,
+						completed.transaction.applicationId, completed.transaction.clientId)) {
+						throw new ApplicationAccountLinkError("APPLICATION_UNAUTHORIZED");
+				}
 
 				const link = await this.links.find(completed.transaction.applicationId, completed.link.externalAccountId);
 				if (!link || link.id !== completed.link.id || link.identitySubjectId !== input.identitySubjectId ||

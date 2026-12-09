@@ -26,6 +26,7 @@ import {
 } from "../src/identity/ownershipProof/Base44OwnershipProofBridge.js";
 import {
 		ELITEPLUS_CLIENT_ID,
+		ELITEPLUS_APPLICATION_ID,
 		ELITEPLUS_RESPONSE_ISSUER,
 		configureElitePlusOwnershipProof,
 } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
@@ -258,7 +259,8 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 	it("wires one primary key only and rejects unmapped NEXT-key configuration", async () => {
 		ensureOidcTestEnvironment();
 		vi.stubEnv("NODE_ENV", "test");
-		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", APPLICATION_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", ELITEPLUS_APPLICATION_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID", randomUUID());
 		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID", KEY_ID);
 		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET", SECRET);
 		vi.stubEnv("HAPI_ELITEPLUS_RESPONSE_ISSUER", RESPONSE_ISSUER);
@@ -278,6 +280,43 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		} finally {
 			await closePostgresPool();
 		}
+	});
+
+	it("requires exactly the approved application and one valid allowed subject", async () => {
+		ensureOidcTestEnvironment();
+		vi.stubEnv("NODE_ENV", "test");
+		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", ELITEPLUS_APPLICATION_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID", "");
+		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID", KEY_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET", SECRET);
+		vi.stubEnv("HAPI_ELITEPLUS_RESPONSE_ISSUER", RESPONSE_ISSUER);
+		configuration.reload();
+		expect(() => configureElitePlusOwnershipProof("https://id.hapiinc.com")).toThrow("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID");
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID", `${randomUUID()},${randomUUID()}`);
+		configuration.reload();
+		expect(() => configureElitePlusOwnershipProof("https://id.hapiinc.com")).toThrow("one HAPI identity subject UUID");
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID", randomUUID());
+		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", APPLICATION_ID);
+		configuration.reload();
+		expect(() => configureElitePlusOwnershipProof("https://id.hapiinc.com")).toThrow("approved Elite+ application UUID");
+	});
+
+	it("rechecks authorization before exchange and before returning a retry", async () => {
+		const options = { authorized: true };
+		const f = await fixture(options);
+		try {
+			const started = (await start(f)).json();
+			const transaction = await f.transactions.findById(started.transactionId);
+			const proof = f.bridge.issue({ userId: OWNER_ID }, transaction!);
+			options.authorized = false;
+			expect((await complete(f, started.transactionId, proof)).statusCode).toBe(403);
+			expect(f.bridge.calls).toHaveLength(0);
+			options.authorized = true;
+			expect((await complete(f, started.transactionId, proof)).statusCode).toBe(200);
+			options.authorized = false;
+			expect((await complete(f, started.transactionId, proof)).statusCode).toBe(403);
+			expect(f.bridge.calls).toHaveLength(1);
+		} finally { await f.app.close(); }
 	});
 
 	it("creates a session-bound transaction and one canonical link without changing member records", async () => {

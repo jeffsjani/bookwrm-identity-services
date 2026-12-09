@@ -31,7 +31,7 @@ export interface ApplicationAccountLinks {
 	reconcile(input: ReconcileApplicationLink): Promise<{ link: ApplicationAccountLink; created: boolean }>;
 }
 function assertEvidence(input: ReconcileApplicationLink): void {
-	if (!input.externalAccountId.trim() || !input.evidence.clientId || !input.evidence.requestId ||
+	if (!input.externalAccountId.trim() || !input.evidence || !input.evidence.clientId || !input.evidence.requestId ||
 		!["OIDC_CONTINUITY", "BOOKWRM_SERVICE_CONTINUITY", "APPLICATION_OWNERSHIP_PROOF"].includes(input.evidence.authority)) {
 		throw new Error("Authoritative account continuity evidence is required");
 	}
@@ -76,14 +76,19 @@ function fromRow(row: LinkRow): ApplicationAccountLink {
 		createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString() };
 }
 export class PostgresApplicationAccountLinks implements ApplicationAccountLinks {
-	constructor(private readonly client: PostgresClient) {}
+	constructor(private readonly client: PostgresClient, private readonly scope?: {
+		tenantId: string; applicationId: string; clientId: string; allowedSubjectId: string;
+	}) {}
 	async isAuthorized(identitySubjectId: string, applicationId: string, clientId: string) {
+		if (this.scope && (identitySubjectId !== this.scope.allowedSubjectId ||
+			applicationId !== this.scope.applicationId || clientId !== this.scope.clientId)) return false;
 		const result = await this.client.query(`SELECT 1 FROM identity_subjects i
 			JOIN applications a ON a.id=$2
 			JOIN tenants t ON t.id=a.tenant_id
 			JOIN oidc_clients c ON c.application_id=a.id AND c.client_id=$3
-			WHERE i.id=$1 AND i.status='ACTIVE' AND a.status='active' AND t.status='active' AND c.status='active'`,
-		[identitySubjectId, applicationId, clientId]);
+			WHERE i.id=$1 AND i.status='ACTIVE' AND a.status='active' AND t.status='active' AND c.status='active'
+				AND ($4::uuid IS NULL OR a.tenant_id=$4::uuid)`,
+		[identitySubjectId, applicationId, clientId, this.scope?.tenantId ?? null]);
 		return result.rows.length > 0;
 	}
 	async find(applicationId: string, externalAccountId: string) {
@@ -94,27 +99,38 @@ export class PostgresApplicationAccountLinks implements ApplicationAccountLinks 
 	}
 	async reconcile(input: ReconcileApplicationLink) {
 		assertEvidence(input);
+		if (this.scope && input.evidence.authority !== "APPLICATION_OWNERSHIP_PROOF") {
+			throw new Error("Application ownership proof is required");
+		}
 		if (!await this.isAuthorized(input.identitySubjectId, input.applicationId, input.evidence.clientId)) {
 			throw new Error("Account continuity authority is not active for this application");
 		}
 		const id = randomUUID();
-		const created = await this.client.query<LinkRow>(`WITH inserted AS (
-			INSERT INTO application_account_links
-				(id,identity_subject_id,application_id,external_account_id,created_at,updated_at)
-			SELECT $1,i.id,a.id,$4,NOW(),NOW() FROM identity_subjects i
+		const created = await this.client.query<LinkRow>(`WITH authorized AS MATERIALIZED (
+			SELECT i.id AS subject_id, a.id AS application_id FROM identity_subjects i
 			JOIN applications a ON a.id=$3
 			JOIN tenants t ON t.id=a.tenant_id
 			JOIN oidc_clients c ON c.application_id=a.id AND c.client_id=$6
 			WHERE i.id=$2 AND i.status='ACTIVE' AND a.status='active'
 				AND t.status='active' AND c.status='active'
+				AND ($9::uuid IS NULL OR a.tenant_id=$9::uuid)
+			FOR SHARE OF i,a,t,c
+		), inserted AS (
+			INSERT INTO application_account_links
+				(id,identity_subject_id,application_id,external_account_id,created_at,updated_at)
+			SELECT $1,subject_id,application_id,$4,NOW(),NOW() FROM authorized
 			ON CONFLICT DO NOTHING RETURNING *
 		), audit AS (
 			INSERT INTO application_account_link_audit
 				(id,identity_subject_id,application_id,external_account_id,authority,client_id,request_id,authentication_method,result)
 			SELECT $1,$2,$3,$4,$5,$6,$7,$8,'created' FROM inserted
 		) SELECT * FROM inserted`, [id, input.identitySubjectId, input.applicationId, input.externalAccountId,
-			input.evidence.authority, input.evidence.clientId, input.evidence.requestId, input.evidence.authenticationMethod]);
+			input.evidence.authority, input.evidence.clientId, input.evidence.requestId, input.evidence.authenticationMethod,
+			this.scope?.tenantId ?? null]);
 		if (created.rows[0]) return { link: fromRow(created.rows[0]), created: true };
+		if (!await this.isAuthorized(input.identitySubjectId, input.applicationId, input.evidence.clientId)) {
+			throw new Error("Account continuity authority is not active for this application");
+		}
 		const existing = await this.find(input.applicationId, input.externalAccountId);
 		const matches = existing?.identitySubjectId === input.identitySubjectId && existing.status === "active";
 		await this.client.query(`INSERT INTO application_account_link_audit
