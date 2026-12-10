@@ -44,6 +44,8 @@ import { protectStagingConsoleInternalLogs } from "../src/oidc/StagingConsoleInt
 import { registerPathOnlyNotFoundHandler, serializeRequestForLog } from "../src/security/RequestLogging.js";
 import { PostgresPasskeyCredentialRepository } from "../src/identity/PostgresPasskeyCredentialRepository.js";
 import { PostgresIdentitySubjectRepository } from "../src/identity/PostgresIdentitySubjectRepository.js";
+import { ELITEPLUS_CLIENT_ID } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
+import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import type { AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
@@ -114,7 +116,8 @@ function diagnosticEvents(logs: string[]): Array<Record<string, unknown>> {
 }
 
 async function emailFixture(options: { emailInteractive?: boolean; clientId?: string; redirectUri?: string; console?: boolean; knownEmail?: string;
-	interactionStore?: AuthorizationInteractionStore; passkeyCredentials?: PostgresPasskeyCredentialRepository } = {}) {
+	interactionStore?: AuthorizationInteractionStore; passkeyCredentials?: PostgresPasskeyCredentialRepository;
+	ownershipPilot?: "allowed-subject" | "other-subject" } = {}) {
 	ensureOidcTestEnvironment();
 	const clientId = options.clientId ?? CLIENT_ID;
 	const redirectUri = options.redirectUri ?? REDIRECT;
@@ -187,6 +190,10 @@ async function emailFixture(options: { emailInteractive?: boolean; clientId?: st
 	} as unknown as AuthenticationProvider;
 	const oidc = new OIDCService({ authenticationProvider: provider, clients: [oidcClient], oidcClients: clients, clientAuthority: h1,
 		interactionStore: options.interactionStore, passkeyCredentials: options.passkeyCredentials });
+	if (options.ownershipPilot) oidc.configureElitePlusOwnershipPilot({
+		identitySubjectId: options.ownershipPilot === "allowed-subject" ? subject.id : randomUUID(),
+		tenantId, applicationId, clientId
+	});
 	oidc.configureEmailAuthentication({
 		async consume(request, token, expectedClient) {
 			const client = await authorizeH1Client(request, h1);
@@ -856,6 +863,54 @@ describe("H6 Universal Login", () => {
 			expect(logged).not.toContain(interaction.handle);
 		} finally { f.lookup.mockRestore(); await f.app.close(); }
 	});
+
+	it.each(["allowed-subject", "other-subject"] as const)(
+		"restricts the Elite+ pilot to fresh email auth and never issues a Base44 SSO code: %s", async ownershipPilot => {
+			vi.stubEnv("HAPI_ACCOUNT_LINKING_API_ENABLED", "false");
+			vi.stubEnv("HAPI_PERSISTENT_SESSIONS_ENABLED", "false");
+			setFlag(true);
+			const f = await emailFixture({ clientId: ELITEPLUS_CLIENT_ID, ownershipPilot });
+			try {
+				const authorize = await f.app.inject({ method: "GET",
+					url: `/authorize?${authorizeQuery("eliteplus-pilot-" + randomUUID(), { client_id: ELITEPLUS_CLIENT_ID })}` });
+				expect(authorize.statusCode).toBe(302);
+				expect(authorize.headers.location).toBe("/login");
+				const cookie = { cookie: `${COOKIE}=${cookieFrom(authorize)}` };
+				const emailPage = await f.app.inject({ method: "GET", url: "/login/email", headers: cookie });
+				expect(emailPage.statusCode).toBe(200);
+				const interaction = { cookie, csrf: csrfFrom(emailPage.body), authorize,
+					handle: cookieFrom(authorize)!, chooser: emailPage };
+				expect((await f.app.inject({ method: "POST", url: "/login/continue",
+					...form({ csrf: interaction.csrf }), headers: { ...form({}).headers, ...interaction.cookie } })).statusCode).toBe(403);
+				expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+				const done = await submitCode(f, interaction, f.delivery.messages[0].code);
+				expect(done.statusCode, done.body).toBe(ownershipPilot === "allowed-subject" ? 200 : 401);
+				expect(done.headers.location).toBeUndefined();
+				const cookies = setCookies(done);
+				const sid = cookies.find(value => value.startsWith(`${HAPI_SESSION_COOKIE}=`));
+				const csrf = cookies.find(value => value.startsWith(`${HAPI_CSRF_COOKIE}=`));
+				if (ownershipPilot === "allowed-subject") {
+					expect(sid).toContain("HttpOnly");
+					expect(csrf).toContain("HttpOnly");
+					const token = sid!.split(";")[0].slice(HAPI_SESSION_COOKIE.length + 1);
+					expect(await f.oidc.getSessionService().resolveSession(token)).toMatchObject({
+						identitySubjectId: f.subject.id, clientId: ELITEPLUS_CLIENT_ID, authenticationMethod: "HAPI_EMAIL"
+					});
+					const redeem = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+						payload: { grant_type: "authorization_code", code: randomUUID(), redirect_uri: REDIRECT } });
+					expect(redeem.json()).toMatchObject({ error: "unauthorized_client" });
+				} else {
+					expect(sid).toBeUndefined();
+					expect(csrf).toBeUndefined();
+				}
+			} finally {
+				vi.unstubAllEnvs();
+				configuration.reload();
+				f.lookup.mockRestore();
+				await f.app.close();
+			}
+		}
+	);
 
 	it("PKCE is preserved: a wrong code_verifier cannot redeem the Universal Login code", async () => {
 		setFlag(true);

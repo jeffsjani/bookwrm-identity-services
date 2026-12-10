@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { featureFlags } from "../config/FeatureFlagService.js";
+import { HAPI_PRODUCTION_ISSUER } from "../config/IssuerPolicy.js";
 import type { InteractiveEmailAuthentication } from "../authentication/InteractiveEmailAuthentication.js";
 import { EmailAuthenticationError } from "../authentication/email/EmailAuthenticationTypes.js";
 import { VerificationError } from "../email/VerificationChallenge.js";
@@ -27,6 +28,7 @@ import {
 import type { HapiSession } from "../models/HapiSession.js";
 import type { ExternalIdentityProvider, IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
 import { OwnershipBridgeUnavailable } from "../identity/ownershipProof/Base44OwnershipProofBridge.js";
+import type { ElitePlusOwnershipPilotScope } from "../identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { OIDCRateLimiter } from "../oidc/infrastructure/OIDCRateLimiter.js";
 import { RefreshTokenRotationService } from "../oidc/refresh/RefreshTokenRotationService.js";
 import { alert, csrfField, escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
@@ -57,6 +59,7 @@ export type AccountAuthenticationMethodsDependencies = {
 		rateLimiter?: OIDCRateLimiter;
 		refreshRotation?: RefreshTokenRotationService;
 		applicationAccountLinkCeremony?: ApplicationAccountLinkCeremony;
+		elitePlusOwnershipPilot?: ElitePlusOwnershipPilotScope;
 };
 
 type ResolvedDependencies = Required<Pick<AccountAuthenticationMethodsDependencies,
@@ -101,12 +104,12 @@ function methodsView(methods: IdentityAuthenticationMethod[]) {
 // design document. Same-origin browser/native API -- NOT an OAuth surface. Non-negotiable
 // invariants enforced here:
 //   1. every endpoint requires a valid, non-stale HAPI session (__Host-hapi_sid);
-//   2. every state-changing request requires the double-submit CSRF header;
+//   2. every state-changing request verifies a session-bound CSRF token;
 //   3. start/complete/unlink require RECENT authentication (step-up window);
 //   4. the browser NEVER supplies trusted provider or application account identifiers -- provider
 //      tokens and application ownership proofs are verified against server-side transactions;
 //   5. linking/unlinking and audit are atomic in the V2-B repository; matching emails never link.
-// The whole surface ships behind the default-off HAPI_ACCOUNT_LINKING_API_ENABLED flag.
+// Only the two application-link endpoints can opt into the separate Elite+ pilot scope.
 export async function registerAccountAuthenticationMethodRoutes(
 		app: FastifyInstance,
 		dependencies: AccountAuthenticationMethodsDependencies = {}
@@ -149,9 +152,14 @@ export async function registerAccountAuthenticationMethodRoutes(
 
 		// Shared guard: flag, session, rate limits, CSRF (mutations), recent authentication.
 		const authenticate = async (request: FastifyRequest, reply: FastifyReply,
-				options: { mutation: boolean; stepUp: boolean; csrf?: string }): Promise<AuthenticatedContext | null> => {
-				if (!enabled()) {
+				options: { mutation: boolean; stepUp: boolean; csrf?: string; applicationLink?: boolean }): Promise<AuthenticatedContext | null> => {
+				const pilot = options.applicationLink ? dependencies.elitePlusOwnershipPilot : undefined;
+				if (!pilot && !enabled()) {
 						reply.code(404).send({ error: "not_found" });
+						return null;
+				}
+				if (pilot && request.headers.origin !== HAPI_PRODUCTION_ISSUER) {
+						reply.code(403).send({ error: "invalid_origin" });
 						return null;
 				}
 				const token = readSessionCookie(request);
@@ -171,6 +179,11 @@ export async function registerAccountAuthenticationMethodRoutes(
 						}
 						throw error;
 				}
+				if (pilot && (session.identitySubjectId !== pilot.identitySubjectId ||
+						session.clientId !== pilot.clientId || session.authenticationMethod !== "HAPI_EMAIL")) {
+						reply.code(403).send({ error: "application_not_authorized" });
+						return null;
+				}
 				try {
 						await deps().rateLimiter.assertWithinLimits({
 								ip: request.ip, clientId: "hapi-account-linking", userId: session.identitySubjectId });
@@ -183,7 +196,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 						throw error;
 				}
 				if (options.mutation) {
-						const presented = options.csrf ?? request.headers[HAPI_CSRF_HEADER];
+						const presented = pilot ? readCsrfCookie(request) : options.csrf ?? request.headers[HAPI_CSRF_HEADER];
 						try {
 								deps().sessions.verifyCsrfToken(session, typeof presented === "string" ? presented : "");
 						} catch {
@@ -564,7 +577,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 		});
 
 		app.post("/account/application-links/start", { bodyLimit: 4096 }, async (request, reply) => {
-				const context = await authenticate(request, reply, { mutation: true, stepUp: true });
+				const context = await authenticate(request, reply, { mutation: true, stepUp: true, applicationLink: true });
 				if (!context) return reply;
 				const ceremony = deps().applicationAccountLinkCeremony;
 				if (!ceremony) {
@@ -603,7 +616,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 		});
 
 		app.post("/account/application-links/complete", { bodyLimit: 12288 }, async (request, reply) => {
-				const context = await authenticate(request, reply, { mutation: true, stepUp: true });
+				const context = await authenticate(request, reply, { mutation: true, stepUp: true, applicationLink: true });
 				if (!context) return reply;
 				const ceremony = deps().applicationAccountLinkCeremony;
 				if (!ceremony) {

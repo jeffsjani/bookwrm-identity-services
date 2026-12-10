@@ -269,7 +269,8 @@ export class ApplicationAccountLinkCeremony {
 				private readonly transactions: ApplicationAccountLinkTransactionStore,
 				private readonly verifier: ApplicationOwnershipProofVerifier,
 				private readonly clock: () => number = () => Date.now(),
-				private readonly recovery?: ApplicationOwnershipProofRecovery
+				private readonly recovery?: ApplicationOwnershipProofRecovery,
+				private readonly allowedExternalAccountId?: string
 		) {}
 
 		async start(input: StartApplicationAccountLinkInput): Promise<ApplicationAccountLinkTransaction> {
@@ -434,6 +435,10 @@ export class ApplicationAccountLinkCeremony {
 				if (!completed || completed.transaction.identitySubjectId !== input.identitySubjectId ||
 						completed.transaction.sessionId !== input.sessionId ||
 						digest(input.ownershipProof) !== completed.proofHash) return null;
+				if (this.allowedExternalAccountId !== undefined &&
+						completed.link.externalAccountId !== this.allowedExternalAccountId) {
+						throw new ApplicationAccountLinkError("PROOF_REJECTED");
+				}
 				if (!await this.links.isAuthorized(completed.transaction.identitySubjectId,
 						completed.transaction.applicationId, completed.transaction.clientId)) {
 						throw new ApplicationAccountLinkError("APPLICATION_UNAUTHORIZED");
@@ -454,6 +459,7 @@ export class ApplicationAccountLinkCeremony {
 				const now = this.clock();
 				return proof.applicationId === transaction.applicationId &&
 						proof.clientId === transaction.clientId &&
+						(this.allowedExternalAccountId === undefined || proof.externalAccountId === this.allowedExternalAccountId) &&
 						proof.audience === APPLICATION_OWNERSHIP_PROOF_AUDIENCE &&
 						proof.transactionId === transaction.id &&
 						proof.nonce === transaction.nonce &&

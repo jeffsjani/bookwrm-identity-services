@@ -115,7 +115,8 @@ await registerIdentityAccountLinkRoutes(app, { enabled: !isStagingIssuer && !isH
 let googleLinkVerifier: GoogleIdentityTokenVerifier | undefined;
 let appleLinkVerifier: AppleIdentityTokenVerifier | undefined;
 let emailAuthentication: ConfiguredEmailOIDCHandoff | undefined;
-const applicationAccountLinkCeremony = configureElitePlusOwnershipProof(issuer);
+const elitePlusOwnership = configureElitePlusOwnershipProof(issuer);
+if (elitePlusOwnership?.pilot) oidcService.configureElitePlusOwnershipPilot(elitePlusOwnership.pilot);
 const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessionsProvider: () => oidcService.getSessionService(),
 		transactionsProvider: () => oidcService.getFederationTransactions(),
@@ -134,7 +135,8 @@ const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(ap
 				if (!config) return null;
 				return googleLinkVerifier ??= new GoogleIdentityTokenVerifier({ expectedAudiences: [config.clientId] });
 		},
-		...(applicationAccountLinkCeremony ? { applicationAccountLinkCeremony } : {}),
+		...(elitePlusOwnership ? { applicationAccountLinkCeremony: elitePlusOwnership.ceremony,
+				elitePlusOwnershipPilot: elitePlusOwnership.pilot } : {}),
 		appleVerifier: () => {
 				if (!featureFlags.isAppleFederationEnabled()) return null;
 				const config = configuration.getAppleFederationConfiguration();

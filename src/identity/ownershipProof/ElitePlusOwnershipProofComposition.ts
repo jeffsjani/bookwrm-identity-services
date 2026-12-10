@@ -1,4 +1,5 @@
 import { configuration } from "../../config/ConfigurationService.js";
+import { featureFlags } from "../../config/FeatureFlagService.js";
 import { HAPI_PRODUCTION_ISSUER } from "../../config/IssuerPolicy.js";
 import {
 		ApplicationAccountLinkCeremony,
@@ -19,6 +20,13 @@ export const ELITEPLUS_APPLICATION_ID = "3e30e60d-b8c8-4b02-ab22-978f9785c0fc";
 export const ELITEPLUS_RESPONSE_ISSUER = "base44:6a89a92c780c9ffa5ba886bc";
 export const ELITEPLUS_EXCHANGE_URL =
 		"https://waves-elite-sync.base44.app/functions/hapiOwnershipProofExchange";
+
+export type ElitePlusOwnershipPilotScope = {
+	tenantId: string;
+	applicationId: string;
+	clientId: string;
+	identitySubjectId: string;
+};
 
 const REQUIRED_CONFIGURATION = [
 		"HAPI_ELITEPLUS_APPLICATION_ID",
@@ -121,26 +129,47 @@ function readRegistration(): (OwnershipExchangeRegistration & { allowedSubjectId
 
 export function configureElitePlusOwnershipProof(
 		issuer: string
-): ApplicationAccountLinkCeremony | undefined {
-	if (issuer !== HAPI_PRODUCTION_ISSUER) return undefined;
+): { ceremony: ApplicationAccountLinkCeremony; pilot?: ElitePlusOwnershipPilotScope } | undefined {
+	const pilotEnabled = configuration.getFeatureFlag("HAPI_ELITEPLUS_OWNERSHIP_PILOT_ENABLED", false);
+	if (issuer !== HAPI_PRODUCTION_ISSUER) {
+		if (pilotEnabled) throw new Error("Elite+ ownership pilot requires the HAPI production issuer");
+		return undefined;
+	}
+	if (pilotEnabled && featureFlags.isAccountLinkingApiEnabled()) {
+		throw new Error("Elite+ ownership pilot requires global account linking to be disabled");
+	}
 	const registration = readRegistration();
-	if (!registration) return undefined;
+	if (!registration) {
+		if (pilotEnabled) throw new Error("Elite+ ownership pilot requires bridge configuration");
+		return undefined;
+	}
+	const scope = {
+		tenantId: ELITEPLUS_TENANT_ID,
+		applicationId: registration.applicationId,
+		clientId: registration.clientId,
+		identitySubjectId: registration.allowedSubjectId
+	};
+	const allowedMemberId = pilotEnabled ? configuration.require("HAPI_ELITEPLUS_ALLOWED_BASE44_MEMBER_ID").trim() : undefined;
 
 	const verifier = new Base44OwnershipProofVerifier(
 		[registration],
 		createTransport(ELITEPLUS_EXCHANGE_URL)
 	);
 	const pool = getPostgresPool();
-	return new ApplicationAccountLinkCeremony(
-		new PostgresApplicationAccountLinks(pool, {
-			tenantId: ELITEPLUS_TENANT_ID,
-			applicationId: registration.applicationId,
-			clientId: registration.clientId,
-			allowedSubjectId: registration.allowedSubjectId
-		}, fn => withPostgresTransaction(fn, undefined, { acquisitionTimeoutMs: 2000, queryTimeoutMs: 5000 })),
-		new ApplicationAccountLinkTransactionStore(),
-		verifier,
-		Date.now,
-		new PostgresApplicationOwnershipProofRecovery(pool)
-	);
+	return {
+		ceremony: new ApplicationAccountLinkCeremony(
+			new PostgresApplicationAccountLinks(pool, {
+				tenantId: scope.tenantId,
+				applicationId: scope.applicationId,
+				clientId: scope.clientId,
+				allowedSubjectId: scope.identitySubjectId
+			}, fn => withPostgresTransaction(fn, undefined, { acquisitionTimeoutMs: 2000, queryTimeoutMs: 5000 })),
+			new ApplicationAccountLinkTransactionStore(),
+			verifier,
+			Date.now,
+			new PostgresApplicationOwnershipProofRecovery(pool),
+			allowedMemberId
+		),
+		...(pilotEnabled ? { pilot: scope } : {})
+	};
 }

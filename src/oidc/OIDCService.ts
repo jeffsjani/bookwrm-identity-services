@@ -91,6 +91,7 @@ import { AppleIdentityTokenVerifier } from "../identity/federation/AppleIdentity
 import { GoogleIdentityTokenVerifier } from "../identity/federation/GoogleIdentityTokenVerifier.js";
 import type { VerifiedFederatedIdentity } from "../identity/federation/FederatedIdentityTypes.js";
 import { HAPI_SESSION_COOKIE, HapiSessionService } from "../identity/sessions/HapiSessionService.js";
+import type { ElitePlusOwnershipPilotScope } from "../identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import type { HapiSession, HapiSessionAuthenticationMethod } from "../models/HapiSession.js";
 import type { IdentitySubject } from "../models/IdentitySubject.js";
 import type { AuthenticationMethod } from "../models/Application.js";
@@ -98,6 +99,10 @@ import type { AuthenticationMethod } from "../models/Application.js";
 // __Host- prefix: Secure, host-only, Path=/ — the interaction handle cannot be scoped to another domain.
 const UNIVERSAL_LOGIN_COOKIE = "__Host-hapi_login";
 const PASSKEY_ENROLLMENT_COOKIE = "__Host-hapi_passkey";
+const OWNERSHIP_PILOT_LOGIN_ROUTES = new Set([
+		"GET /login", "GET /login/email", "POST /login/email", "GET /login/email/code",
+		"POST /login/email/resend", "POST /login/email/code"
+]);
 const universalLoginEmailSchema = z.string().trim().min(3).max(320).email();
 const isInteractiveEmailMode = (value: unknown): value is InteractiveEmailMode =>
 	value === "AUTHENTICATION" || value === "REGISTRATION" || value === "INELIGIBLE";
@@ -269,6 +274,7 @@ export class OIDCService {
 		private federationTransactions?: FederationTransactionStore;
 		private federationResolution?: FederatedIdentityResolutionService;
 		private sessionService?: HapiSessionService;
+		private elitePlusOwnershipPilot?: ElitePlusOwnershipPilotScope;
 		private appleFederation?: FederatedAuthorizationService;
 		private googleFederation?: FederatedAuthorizationService;
 		private federatedLinkCallback?: (request: FastifyRequest, reply: FastifyReply, transaction: FederationTransaction,
@@ -311,6 +317,10 @@ export class OIDCService {
 				this.emailAuthentication = handoff;
 		}
 
+		configureElitePlusOwnershipPilot(scope: ElitePlusOwnershipPilotScope): void {
+				this.elitePlusOwnershipPilot = scope;
+		}
+
 		configureFederatedLinkCallback(callback: NonNullable<OIDCService["federatedLinkCallback"]>): void {
 				this.federatedLinkCallback = callback;
 		}
@@ -327,7 +337,8 @@ export class OIDCService {
 				this.assertSigningKeyConfiguration();
 
 				const issuer = this.resolveIssuer();
-				const clients = await this.configureClients();
+				const pilot = this.elitePlusOwnershipPilot;
+				const clients = (await this.configureClients()).filter(client => !pilot || client.client_id !== pilot.clientId);
 				const signingKeys = await this.keyRotationService.getSigningKeys();
 				const pkce = this.configurePKCE();
 				const claims = this.configureClaims();
@@ -474,6 +485,15 @@ export class OIDCService {
 								}
 
 								const registration = await resolveRegisteredClient(clientId, this.clientAuthority);
+								if (clientId === this.elitePlusOwnershipPilot?.clientId &&
+										(request.method !== "GET" || !this.isUniversalLoginEnabled() ||
+												!this.emailAuthentication?.interactive ||
+												query.prompt !== undefined || query.max_age !== undefined ||
+												registration.application.id !== this.elitePlusOwnershipPilot.applicationId ||
+												registration.tenant.id !== this.elitePlusOwnershipPilot.tenantId)) {
+										error = "unauthorized_client";
+										return reply.code(403).send({ error: "unauthorized_client" });
+								}
 								if (query.idp_hint !== undefined) {
 										// Provider routing is not implemented; even an allowlisted provider cannot select a route yet.
 										return reply.code(400).send({ error: "invalid_request", error_description: "Provider selection is not enabled" });
@@ -769,6 +789,11 @@ export class OIDCService {
 										reply.code(400);
 										error = "Client authentication failed";
 										return { error: "invalid_client", error_description: error };
+								}
+								if (clientId && clientId === this.elitePlusOwnershipPilot?.clientId) {
+										reply.code(400);
+										error = "Client is restricted to the ownership pilot";
+										return { error: "unauthorized_client", error_description: error };
 								}
 
 								// HAPI ID V2-C: grant_type=refresh_token exists ONLY behind the default-off
@@ -1293,6 +1318,9 @@ export class OIDCService {
 		}
 
 		private async issueAuthorizationRedirect(user: AuthenticatedUser, context: PendingAuthorizationContext): Promise<string> {
+				if (context.clientId === this.elitePlusOwnershipPilot?.clientId) {
+						throw new VerificationError("UNAUTHORIZED", 403);
+				}
 				await requireApplicationMethod(context.clientId, this.clientAuthority,
 						this.applicationMethodFor(user.authenticationMethod));
 				const authorizationCode = this.createAuthorizationCode();
@@ -1512,6 +1540,14 @@ export class OIDCService {
 								expired(reply);
 								return null;
 						}
+						const pilot = this.elitePlusOwnershipPilot;
+						if (pilot && interaction.clientId === pilot.clientId &&
+								(!OWNERSHIP_PILOT_LOGIN_ROUTES.has(routeLabel) ||
+										interaction.binding?.applicationId !== pilot.applicationId ||
+										interaction.binding.tenantId !== pilot.tenantId)) {
+								reply.code(403).send({ error: "unauthorized_client" });
+								return null;
+						}
 						logUniversalLoginDiagnostic(app, {
 								event: "UNIVERSAL_LOGIN_INTERACTION_LOADED", route: routeLabel, clientId: interaction.clientId, correlationId,
 								cookiePresent, interactionFound: true, remainingTtlBucket: bucketRemainingTtl(interaction.expiresAt - Date.now())
@@ -1533,8 +1569,9 @@ export class OIDCService {
 				const renderChooser = async (request: FastifyRequest, reply: FastifyReply, interaction: AuthorizationInteraction,
 						status = 200, errorMessage?: string) => {
 						const registration = await resolveRegisteredClient(interaction.clientId, this.clientAuthority);
-						const externalAllowed = registration.application.allowedAuthenticationMethods.includes("EXTERNAL_OIDC");
-						const continuation = await this.detectSessionContinuation(request);
+						const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId;
+						const externalAllowed = !pilot && registration.application.allowedAuthenticationMethods.includes("EXTERNAL_OIDC");
+						const continuation = pilot ? null : await this.detectSessionContinuation(request);
 						const premium = featureFlags.isMagicalLoginUiEnabled();
 						const method = continuation?.session.authenticationMethod;
 						const canContinue = continuation && (!premium || (method !== "PASSKEY" &&
@@ -1543,12 +1580,12 @@ export class OIDCService {
 								(method !== "APPLE" || Boolean(this.federatedService("APPLE")))));
 						return send(reply, status, chooserPage({ tenantName: interaction.binding?.tenantName, csrf: interaction.csrf,
 								clientId: interaction.clientId,
-								faceAvailable: registration.application.allowedAuthenticationMethods.includes("PRIVATEID_FACE") ? undefined : false,
+								faceAvailable: !pilot && registration.application.allowedAuthenticationMethods.includes("PRIVATEID_FACE") ? undefined : false,
 								emailAvailable: Boolean(interaction.binding && this.emailAuthentication?.interactive &&
 										registration.application.allowedAuthenticationMethods.includes("HAPI_EMAIL")),
 								appleAvailable: externalAllowed && Boolean(this.federatedService("APPLE")),
 								googleAvailable: externalAllowed && Boolean(this.federatedService("GOOGLE")),
-								passkeyAvailable: featureFlags.isPasskeyAuthenticationEnabled() &&
+								passkeyAvailable: !pilot && featureFlags.isPasskeyAuthenticationEnabled() &&
 										registration.application.allowedAuthenticationMethods.includes("PASSKEY"),
 								...(canContinue ? { continueAs: premium
 										? (continuation.subject.emailVerified && continuation.subject.email ? continuation.subject.email : "your account")
@@ -2006,7 +2043,8 @@ export class OIDCService {
 												error: "Enter a valid email address." }));
 								}
 								const started = await this.emailAuthentication!.interactive!.start(authority, email.data,
-										connectingApple(interaction) ? { authenticationOnly: true } : undefined);
+										connectingApple(interaction) || interaction.clientId === this.elitePlusOwnershipPilot?.clientId
+												? { authenticationOnly: true } : undefined);
 								if (!await this.interactions.save(loaded.handle, { ...interaction,
 									email: { challengeId: started.challengeId, mode: started.mode } })) {
 										logUniversalLoginDiagnostic(app, { event: "UNIVERSAL_LOGIN_INTERACTION_FAILED", route: "POST /login/email",
@@ -2100,7 +2138,10 @@ export class OIDCService {
 												clientId: interaction.clientId, csrf: interaction.csrf, connectApple: true,
 												error: "Confirm that you want to connect Apple to continue." }));
 								}
-								if (connectingApple(interaction) && mode === "REGISTRATION") throw new EmailAuthenticationError();
+								const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId
+										? this.elitePlusOwnershipPilot : undefined;
+								if ((pilot && mode !== "AUTHENTICATION") ||
+										(connectingApple(interaction) && mode === "REGISTRATION")) throw new EmailAuthenticationError();
 								const code = typeof loaded.body.code === "string" && loaded.body.code.length <= 128 ? loaded.body.code.trim() : "";
 								const interactive = this.emailAuthentication!.interactive!;
 								const verification = await interactive.verify(authority, interaction.email.challengeId, code, mode);
@@ -2129,7 +2170,7 @@ export class OIDCService {
 								};
 								const linkConflict = () => send(reply, 409, messagePage({ title: "Apple sign-in could not be connected",
 										message: "This sign-in could not be connected to your account. Start again or contact support." }));
-								if (await passkeyOffered(interaction)) {
+								if (!pilot && await passkeyOffered(interaction)) {
 										const principal = verification.mode === "REGISTRATION" ? verification.principal
 												: await interactive.consumeResult(authority, verification.authenticationResult);
 										const offered = await this.interactions.offerPasskeyEnrollment(loaded.handle, interaction, principal);
@@ -2153,6 +2194,18 @@ export class OIDCService {
 										clientId: interaction.clientId, correlationId });
 								const principal = verification.mode === "REGISTRATION" ? verification.principal
 									: await interactive.consumeResult(authority, verification.authenticationResult);
+								if (pilot) {
+										if (principal.id !== pilot.identitySubjectId || principal.authenticationMethod !== "HAPI_EMAIL") {
+												throw new EmailAuthenticationError();
+										}
+										const sessionCookies = await this.maybeEstablishSession(request, principal, interaction.clientId, true);
+										if (!sessionCookies) return unavailable(reply);
+										reply.header("Set-Cookie", [this.interactionCookie(null), ...sessionCookies]);
+										return send(reply, 200, messagePage({
+												title: "Ready for the Elite+ ownership pilot",
+												message: "Continue the ownership check with your pilot operator. No Elite+ sign-in was performed."
+										}));
+								}
 								if (!await connectVerifiedApple(principal, consumed)) return linkConflict();
 								logUniversalLoginDiagnostic(app, {
 									event: verification.mode === "REGISTRATION" ? "EMAIL_REGISTRATION_COMPLETED" : "EMAIL_AUTHENTICATION_COMPLETED",
@@ -2304,7 +2357,8 @@ export class OIDCService {
 								// user returns to their chooser with a friendly message instead of a dead end.
 								const handle = error.transaction?.interactionHandle;
 								const interaction = handle ? await this.interactions.find(handle) : null;
-								if (interaction && await this.interactionClientStillValid(interaction)) {
+								if (interaction && interaction.clientId !== this.elitePlusOwnershipPilot?.clientId &&
+										await this.interactionClientStillValid(interaction)) {
 										return renderChooser(request, reply, interaction, 400,
 												error.code === "provider_denied"
 														? "Sign-in was cancelled. Choose how you want to continue."
@@ -2320,7 +2374,8 @@ export class OIDCService {
 						}
 						if (transaction.purpose !== "login" || !transaction.interactionHandle) return expired(reply);
 						const interaction = await this.interactions.find(transaction.interactionHandle);
-						if (!interaction || !await this.interactionClientStillValid(interaction)) return expired(reply);
+						if (!interaction || interaction.clientId === this.elitePlusOwnershipPilot?.clientId ||
+								!await this.interactionClientStillValid(interaction)) return expired(reply);
 						const resolution = await this.getFederationResolution().resolveForLogin(verified);
 						if (resolution.status === "subject_inactive") {
 								logLogin(request, flow, interaction, startedAt, false, "subject_inactive");
@@ -2813,17 +2868,16 @@ export class OIDCService {
 						.find(value => value.startsWith(`${HAPI_SESSION_COOKIE}=`))?.slice(HAPI_SESSION_COOKIE.length + 1) || undefined;
 		}
 
-		// V2-D session establishment at Universal Login completion. Gated on
-		// HAPI_PERSISTENT_SESSIONS_ENABLED (default OFF -- byte-identical behavior otherwise), and
-		// never allowed to break the login itself. Fixation-safe: any session token the browser
-		// already held is revoked by establishSession before the new one exists.
+		// Use the existing session store for the approved email-only pilot without enabling
+		// session issuance or continuation for other clients.
 		private async maybeEstablishSession(request: FastifyRequest, principal: AuthenticatedUser,
-				clientId: string): Promise<string[] | undefined> {
-				if (!featureFlags.isPersistentSessionsEnabled() || !principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
+				clientId: string, elitePlusPilot = false): Promise<string[] | undefined> {
+				if ((!elitePlusPilot && !featureFlags.isPersistentSessionsEnabled()) ||
+						!principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
 						return undefined;
 				}
 				try {
-						const supersedes = this.readSessionCookie(request);
+						const supersedes = elitePlusPilot ? undefined : this.readSessionCookie(request);
 						const userAgent = request.headers["user-agent"];
 						const established = await this.getSessionService().establishSession({
 								identitySubjectId: principal.id,
@@ -2833,7 +2887,7 @@ export class OIDCService {
 								...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
 								...(supersedes !== undefined ? { supersedesSessionToken: supersedes } : {})
 						});
-						return featureFlags.isAccountLinkingApiEnabled()
+						return (elitePlusPilot || featureFlags.isAccountLinkingApiEnabled())
 								? [established.setCookie, established.csrfCookie] : [established.setCookie];
 				} catch (error) {
 						request.log.error({ event: "HAPI_SESSION_ESTABLISH_FAILED" }, "Failed to establish HAPI session");

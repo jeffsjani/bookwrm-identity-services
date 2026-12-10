@@ -28,9 +28,10 @@ import {
 		ELITEPLUS_CLIENT_ID,
 		ELITEPLUS_APPLICATION_ID,
 		ELITEPLUS_RESPONSE_ISSUER,
+		ELITEPLUS_TENANT_ID,
 		configureElitePlusOwnershipProof,
 } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
-import { HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
+import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import { closePostgresPool } from "../src/identity/infrastructure/PostgresInfrastructure.js";
 import { HAPI_CSRF_HEADER, registerAccountAuthenticationMethodRoutes } from "../src/routes/accountAuthenticationMethods.js";
@@ -176,17 +177,19 @@ class SyntheticBase44Bridge {
 	}
 }
 
-async function fixture(options: { authorized?: boolean; links?: ApplicationAccountLinks } = {}) {
+async function fixture(options: { authorized?: boolean; links?: ApplicationAccountLinks; pilot?: boolean } = {}) {
 	ensureOidcTestEnvironment();
 	vi.stubEnv("NODE_ENV", "test");
-	vi.stubEnv("HAPI_ACCOUNT_LINKING_API_ENABLED", "true");
+	vi.stubEnv("HAPI_ACCOUNT_LINKING_API_ENABLED", String(!options.pilot));
 	configuration.reload();
 
 	let now = Date.now();
 	const clock = () => now;
 	const subjectId = randomUUID();
 	const sessions = new HapiSessionService(new InMemoryHapiSessionRepository(), undefined, () => new Date(now));
-	const established = await sessions.establishSession({ identitySubjectId: subjectId, authenticationMethod: "HAPI_EMAIL" });
+	const established = await sessions.establishSession({
+		identitySubjectId: subjectId, authenticationMethod: "HAPI_EMAIL", clientId: ELITEPLUS_CLIENT_ID
+	});
 	const headers = {
 		cookie: `${HAPI_SESSION_COOKIE}=${established.sessionToken}`,
 		[HAPI_CSRF_HEADER]: established.csrfToken
@@ -203,16 +206,31 @@ async function fixture(options: { authorized?: boolean; links?: ApplicationAccou
 	}], bridge.transport, clock);
 	const transactions = new ApplicationAccountLinkTransactionStore(undefined, clock);
 	const recovery = new InMemoryApplicationOwnershipProofRecovery();
-	const ceremony = new ApplicationAccountLinkCeremony(registryLinks, transactions, verifier, clock, recovery);
+	const ceremony = new ApplicationAccountLinkCeremony(registryLinks, transactions, verifier, clock, recovery,
+		options.pilot ? OWNER_ID : undefined);
 	const app: FastifyInstance = Fastify();
-	await registerAccountAuthenticationMethodRoutes(app, {
+	const callback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessions,
-		applicationAccountLinkCeremony: ceremony
+		applicationAccountLinkCeremony: ceremony,
+		...(options.pilot ? { elitePlusOwnershipPilot: {
+			identitySubjectId: subjectId, clientId: ELITEPLUS_CLIENT_ID, applicationId: APPLICATION_ID, tenantId: ELITEPLUS_TENANT_ID
+		} } : {})
+	});
+	if (options.pilot) {
+		headers.cookie += `; ${HAPI_CSRF_COOKIE}=${established.csrfToken}`;
+		Object.assign(headers, { origin: OWNERSHIP_BRIDGE_ISSUER });
+	}
+	app.get("/synthetic-link-callback", (request, reply) => {
+		const subject = { provider: "GOOGLE" as const, providerIssuer: "synthetic", providerSubject: "synthetic",
+			audience: "synthetic", evidenceReference: "synthetic", isPrivateRelayEmail: false, expiresAt: now };
+		return callback(request, reply, { version: 1, provider: "GOOGLE", purpose: "link", identitySubjectId: subjectId,
+			sessionId: established.session.id, id: randomUUID(), state: "synthetic", nonce: "synthetic",
+			createdAt: now, expiresAt: now + 1000 }, subject);
 	});
 	await app.ready();
 
 	return {
-		app, subjectId, headers, bridge, transactions, registryLinks, recovery,
+		app, subjectId, headers, bridge, transactions, registryLinks, recovery, sessions,
 		now: () => now, advance: (ms: number) => { now += ms; }
 	};
 }
@@ -269,7 +287,7 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		vi.stubEnv("DATABASE_URL", "postgres://synthetic:synthetic@127.0.0.1:1/synthetic");
 		configuration.reload();
 		try {
-			expect(configureElitePlusOwnershipProof("https://id.hapiinc.com")).toBeInstanceOf(ApplicationAccountLinkCeremony);
+			expect(configureElitePlusOwnershipProof("https://id.hapiinc.com")?.ceremony).toBeInstanceOf(ApplicationAccountLinkCeremony);
 			vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID_NEXT", "unmapped-key");
 			configuration.reload();
 			expect(() => configureElitePlusOwnershipProof("https://id.hapiinc.com"))
@@ -301,6 +319,75 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", APPLICATION_ID);
 		configuration.reload();
 		expect(() => configureElitePlusOwnershipProof("https://id.hapiinc.com")).toThrow("approved Elite+ application UUID");
+	});
+
+	it("requires a designated member and rejects combining the pilot with broad account linking", () => {
+		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_PILOT_ENABLED", "true");
+		vi.stubEnv("HAPI_ACCOUNT_LINKING_API_ENABLED", "true");
+		configuration.reload();
+		expect(() => configureElitePlusOwnershipProof(OWNERSHIP_BRIDGE_ISSUER)).toThrow("global account linking");
+		expect(() => configureElitePlusOwnershipProof("https://id-staging.hapiinc.com")).toThrow("production issuer");
+		vi.stubEnv("HAPI_ACCOUNT_LINKING_API_ENABLED", "false");
+		vi.stubEnv("HAPI_ELITEPLUS_APPLICATION_ID", ELITEPLUS_APPLICATION_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_SUBJECT_ID", randomUUID());
+		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID", KEY_ID);
+		vi.stubEnv("HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET", SECRET);
+		vi.stubEnv("HAPI_ELITEPLUS_RESPONSE_ISSUER", RESPONSE_ISSUER);
+		vi.stubEnv("HAPI_ELITEPLUS_ALLOWED_BASE44_MEMBER_ID", "");
+		configuration.reload();
+		expect(() => configureElitePlusOwnershipProof(OWNERSHIP_BRIDGE_ISSUER)).toThrow("HAPI_ELITEPLUS_ALLOWED_BASE44_MEMBER_ID");
+	});
+
+	it("keeps global routes closed at the origin while admitting only the scoped, CSRF-protected pilot session", async () => {
+		const f = await fixture({ pilot: true });
+		try {
+			for (const [method, url] of [
+				["GET", "/account/authentication-methods"],
+				["POST", "/account/authentication-methods/link"],
+				["POST", "/account/authentication-methods/link/complete"],
+				["DELETE", "/account/authentication-methods/synthetic"],
+				["GET", "/account/sign-in-methods"],
+				["GET", "/account/sign-in-methods/reauthenticate"],
+				["POST", "/account/sign-in-methods/reauthenticate"],
+				["POST", "/account/sign-in-methods/reauthenticate/code"],
+				["POST", "/account/sign-in-methods/google"],
+				["POST", "/account/sign-in-methods/apple"],
+				["GET", "/synthetic-link-callback"]
+			] as const) {
+				expect((await f.app.inject({ method, url, headers: f.headers })).statusCode).toBe(404);
+			}
+			const request = (headers: Record<string, string>) => start({ ...f, headers });
+			expect((await request({ ...f.headers, origin: "https://direct-origin.example" })).statusCode).toBe(403);
+			expect((await request({ origin: OWNERSHIP_BRIDGE_ISSUER })).statusCode).toBe(401);
+			expect((await request({ ...f.headers, cookie: f.headers.cookie.split(";")[0] })).statusCode).toBe(403);
+			for (const [identitySubjectId, clientId] of [[randomUUID(), ELITEPLUS_CLIENT_ID], [f.subjectId, "other-client"]]) {
+				const foreign = await f.sessions.establishSession({ identitySubjectId, clientId, authenticationMethod: "HAPI_EMAIL" });
+				expect((await request({
+					origin: OWNERSHIP_BRIDGE_ISSUER,
+					cookie: `${HAPI_SESSION_COOKIE}=${foreign.sessionToken}; ${HAPI_CSRF_COOKIE}=${foreign.csrfToken}`
+				})).statusCode).toBe(403);
+			}
+			expect((await start(f, randomUUID())).statusCode).toBe(403);
+			expect((await start(f)).statusCode).toBe(200);
+		} finally { await f.app.close(); }
+	});
+
+	it("will not reconcile a different Base44 member even with a valid signed proof", async () => {
+		const f = await fixture({ pilot: true });
+		try {
+			const transaction = (await start(f)).json();
+			const stored = (await f.transactions.findById(transaction.transactionId))!;
+			const otherMember = "different-approved-member";
+			f.bridge.members.set(otherMember, structuredClone(f.bridge.members.get(OWNER_ID)!));
+			const wrongProof = f.bridge.issue({ userId: otherMember }, stored);
+			expect((await complete(f, transaction.transactionId, wrongProof)).json()).toMatchObject({ error: "ownership_proof_rejected" });
+			expect(await f.registryLinks.find(APPLICATION_ID, otherMember)).toBeUndefined();
+			const fresh = (await start(f)).json();
+			const rightProof = f.bridge.issue({ userId: OWNER_ID }, (await f.transactions.findById(fresh.transactionId))!);
+			expect((await complete(f, fresh.transactionId, rightProof)).json()).toMatchObject({
+				created: true, link: { identitySubjectId: f.subjectId, externalAccountId: OWNER_ID }
+			});
+		} finally { await f.app.close(); }
 	});
 
 	it("rechecks authorization before exchange and before returning a retry", async () => {
