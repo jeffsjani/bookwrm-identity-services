@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
-import { chromium } from "playwright";
+import { chromium, type Browser } from "playwright";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { configuration } from "../src/config/ConfigurationService.js";
@@ -378,43 +378,49 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 		} finally { await f.app.close(); }
 	});
 
+	const base44 = "https://waves-elite-sync.base44.app";
+
+	async function openPilotPage(f: Awaited<ReturnType<typeof fixture>>, browser: Browser) {
+		const context = await browser.newContext();
+		await context.addCookies(f.headers.cookie.split("; ").map(cookie => {
+			const [name, value] = cookie.split("=");
+			return { name, value, url: OWNERSHIP_BRIDGE_ISSUER, httpOnly: true, secure: true };
+		}));
+		const entry = `${OWNERSHIP_BRIDGE_ISSUER}/login/email/code`;
+		const rendered = elitePlusOwnershipPilotPage({ applicationId: APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID });
+		const requests: string[] = [];
+		await context.route("**/*", async route => {
+			const request = route.request();
+			const url = request.url();
+			if (url === entry) {
+				return route.fulfill({ contentType: "text/html", body: rendered.html, headers: {
+					"content-security-policy": rendered.contentSecurityPolicy,
+					"cross-origin-opener-policy": "same-origin-allow-popups",
+					"referrer-policy": "no-referrer"
+				} });
+			}
+			if (url === `${base44}/hapi-ownership-pilot`) return route.fulfill({ contentType: "text/html", body: "<title>Elite+ consent</title>" });
+			if (url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/start` ||
+					url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/complete`) {
+				const path = new URL(url).pathname;
+				requests.push(path);
+				const result = await f.app.inject({
+					method: "POST", url: path, headers: await request.allHeaders(), payload: request.postData() ?? undefined
+				});
+				return route.fulfill({ status: result.statusCode, contentType: "application/json", body: result.payload });
+			}
+			return route.abort();
+		});
+		const page = await context.newPage();
+		await page.goto(entry);
+		return { page, requests };
+	}
+
 	it("links once from the consenting browser through the pinned Elite+ popup", async () => {
 		const f = await fixture({ pilot: true });
 		const browser = await chromium.launch();
 		try {
-			const context = await browser.newContext();
-			await context.addCookies(f.headers.cookie.split("; ").map(cookie => {
-				const [name, value] = cookie.split("=");
-				return { name, value, url: OWNERSHIP_BRIDGE_ISSUER, httpOnly: true, secure: true };
-			}));
-			const base44 = "https://waves-elite-sync.base44.app";
-			const entry = `${OWNERSHIP_BRIDGE_ISSUER}/login/email/code`;
-			const rendered = elitePlusOwnershipPilotPage({ applicationId: APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID });
-			const requests: string[] = [];
-			await context.route("**/*", async route => {
-				const request = route.request();
-				const url = request.url();
-				if (url === entry) {
-					return route.fulfill({ contentType: "text/html", body: rendered.html, headers: {
-						"content-security-policy": rendered.contentSecurityPolicy,
-						"cross-origin-opener-policy": "same-origin-allow-popups",
-						"referrer-policy": "no-referrer"
-					} });
-				}
-				if (url === `${base44}/hapi-ownership-pilot`) return route.fulfill({ contentType: "text/html", body: "<title>Elite+ consent</title>" });
-				if (url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/start` ||
-						url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/complete`) {
-					const path = new URL(url).pathname;
-					requests.push(path);
-					const result = await f.app.inject({
-						method: "POST", url: path, headers: await request.allHeaders(), payload: request.postData() ?? undefined
-					});
-					return route.fulfill({ status: result.statusCode, contentType: "application/json", body: result.payload });
-				}
-				return route.abort();
-			});
-			const page = await context.newPage();
-			await page.goto(entry);
+			const { page, requests } = await openPilotPage(f, browser);
 			expect(requests).toEqual([]);
 			const opened = page.waitForEvent("popup");
 			await page.getByRole("button", { name: /I agree/ }).click();
@@ -460,6 +466,58 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 			expect(await f.registryLinks.find(APPLICATION_ID, OWNER_ID)).toMatchObject({
 				identitySubjectId: f.subjectId, status: "active"
 			});
+		} finally { await browser.close(); await f.app.close(); }
+	}, 15000);
+
+	it("starts nothing before consent and submits no proof after Elite+ cancellation", async () => {
+		const f = await fixture({ pilot: true });
+		const browser = await chromium.launch();
+		try {
+			const { page, requests } = await openPilotPage(f, browser);
+			await page.evaluate(origin => {
+				window.dispatchEvent(new MessageEvent("message", { origin, source: window,
+					data: { type: "hapi.eliteplus.ownership.ready.v1" } }));
+			}, base44);
+			const opened = page.waitForEvent("popup");
+			await page.getByRole("button", { name: /I agree/ }).click();
+			const popup = await opened;
+			await popup.waitForLoadState();
+			expect(requests).toEqual([]);
+			const outcome = await popup.evaluate(origin => new Promise<{ transactionId: string; result: string }>(resolve => {
+				let transactionId = "";
+				window.addEventListener("message", event => {
+					if (event.origin !== origin) return;
+					if (event.data.type === "hapi.eliteplus.ownership.transaction.v1") {
+						transactionId = event.data.transaction.transactionId;
+						window.opener.postMessage({ type: "hapi.eliteplus.ownership.cancel.v1", transactionId: "unrelated-transaction" }, origin);
+						window.opener.postMessage({ type: "hapi.eliteplus.ownership.cancel.v1", transactionId }, origin);
+						window.opener.postMessage({ type: "hapi.eliteplus.ownership.proof.v1", transactionId, proofCode: "A".repeat(43) }, origin);
+					}
+					if (event.data.type === "hapi.eliteplus.ownership.result.v1") resolve({ transactionId, result: event.data.result });
+				});
+				window.opener.postMessage({ type: "hapi.eliteplus.ownership.ready.v1" }, origin);
+			}), OWNERSHIP_BRIDGE_ISSUER);
+			expect(outcome.result).toBe("cancelled");
+			await page.waitForTimeout(200);
+			expect(await page.getByRole("status").textContent()).toContain("No proof was submitted");
+			expect(requests).toEqual(["/account/application-links/start"]);
+			expect(f.bridge.calls).toHaveLength(0);
+			expect(await f.registryLinks.find(APPLICATION_ID, OWNER_ID)).toBeUndefined();
+		} finally { await browser.close(); await f.app.close(); }
+	}, 15000);
+
+	it("treats a closed Elite+ window as cancellation without contacting HAPI", async () => {
+		const f = await fixture({ pilot: true });
+		const browser = await chromium.launch();
+		try {
+			const { page, requests } = await openPilotPage(f, browser);
+			const opened = page.waitForEvent("popup");
+			await page.getByRole("button", { name: /I agree/ }).click();
+			await (await opened).close();
+			await expect.poll(() => page.getByRole("status").textContent()).toContain("Elite+ window closed");
+			expect(await page.getByRole("button", { name: /I agree/ }).isDisabled()).toBe(true);
+			expect(requests).toEqual([]);
+			expect(f.bridge.calls).toHaveLength(0);
 		} finally { await browser.close(); await f.app.close(); }
 	}, 15000);
 
