@@ -890,6 +890,9 @@ describe("H6 Universal Login", () => {
 				const sid = cookies.find(value => value.startsWith(`${HAPI_SESSION_COOKIE}=`));
 				const csrf = cookies.find(value => value.startsWith(`${HAPI_CSRF_COOKIE}=`));
 				if (ownershipPilot === "allowed-subject") {
+					expect(done.headers["cross-origin-opener-policy"]).toBe("same-origin-allow-popups");
+					expect(done.headers["cache-control"]).toBe("no-store");
+					expect(done.body).toContain("I agree - link my HAPI ID and Elite+ accounts");
 					expect(sid).toContain("HttpOnly");
 					expect(csrf).toContain("HttpOnly");
 					const token = sid!.split(";")[0].slice(HAPI_SESSION_COOKIE.length + 1);
@@ -900,6 +903,8 @@ describe("H6 Universal Login", () => {
 						payload: { grant_type: "authorization_code", code: randomUUID(), redirect_uri: REDIRECT } });
 					expect(redeem.json()).toMatchObject({ error: "unauthorized_client" });
 				} else {
+					expect(done.headers["cross-origin-opener-policy"]).toBeUndefined();
+					expect(done.body).not.toContain("link-accounts");
 					expect(sid).toBeUndefined();
 					expect(csrf).toBeUndefined();
 				}

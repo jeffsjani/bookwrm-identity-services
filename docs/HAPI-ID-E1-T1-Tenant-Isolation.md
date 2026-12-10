@@ -64,6 +64,13 @@ server-side, using the authenticated member, approval status, and explicit conse
 Do not pair by email or send bridge secrets, OTPs, proof codes, or session cookies
 through chat or the PR.
 
+After OTP, the private linking screen opens only the pinned Elite+ pilot popup.
+The screen calls the existing HAPI endpoints from the HAPI origin; it exchanges
+transaction data and the single-use proof in memory with the pinned popup.
+The [Base44 build prompt](./HAPI-ID-B3-Elite-Plus-Base44-Build-Prompt.md) defines
+the other half of the ceremony. Keep the pilot off until that half is implemented
+and verified, including Base44's server-verifiable fresh login and consent.
+
 For the release, deploy with the pilot off and `eliteplus-web` suspended. Verify
 startup, the four nullable intent columns, and existing authentication. Then,
 under the approved pilot window, configure the matching bridge credentials and

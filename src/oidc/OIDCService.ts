@@ -70,6 +70,7 @@ import {
 		type AuthorizationInteractionBinding
 } from "./AuthorizationInteractionStore.js";
 import { chooserPage, codePage, emailPage, federatedAccountChoicePage, messagePage, passkeyManagePage, passkeyNameInUsePage, passkeyOfferPage, passkeyRevokeConfirmationPage, type RenderedLoginPage } from "./UniversalLoginPages.js";
+import { elitePlusOwnershipPilotPage } from "./ElitePlusOwnershipPilotPage.js";
 import type { InteractiveEmailAuthority, InteractiveEmailMode } from "../authentication/InteractiveEmailAuthentication.js";
 import { bucketRemainingTtl, diagnosticCorrelationId, logUniversalLoginDiagnostic } from "./UniversalLoginDiagnostics.js";
 import {
@@ -2201,10 +2202,9 @@ export class OIDCService {
 										const sessionCookies = await this.maybeEstablishSession(request, principal, interaction.clientId, true);
 										if (!sessionCookies) return unavailable(reply);
 										reply.header("Set-Cookie", [this.interactionCookie(null), ...sessionCookies]);
-										return send(reply, 200, messagePage({
-												title: "Ready for the Elite+ ownership pilot",
-												message: "Continue the ownership check with your pilot operator. No Elite+ sign-in was performed."
-										}));
+										// This page alone needs an opener relationship with the fixed Elite+ popup.
+										reply.header("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+										return send(reply, 200, elitePlusOwnershipPilotPage(pilot));
 								}
 								if (!await connectVerifiedApple(principal, consumed)) return linkConflict();
 								logUniversalLoginDiagnostic(app, {

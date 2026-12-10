@@ -1,0 +1,48 @@
+# Paste into the Elite+ Base44 development chat
+
+Implement one private, attended HAPI ID ownership-linking ceremony in the existing **Elite+ `waves-elite-sync`** app. The published ownership-proof backend already exists. Add the smallest private browser experience; do not enable HAPI public SSO, create accounts, change default login, modify roles/approvals/Commerce, link by email, or publish during development.
+
+## Private page and fresh sign-ins
+
+Create `https://waves-elite-sync.base44.app/hapi-ownership-pilot`. This is a **new** route, not a route that currently works. Do not list it in public navigation. Server-side, use the normal authenticated member context (`auth.me().id`), require a still-active approved member, and compare the ID exactly with `HAPI_PILOT_BASE44_USER_ID`. Use the existing verified `HAPI_PILOT_HAPI_SUBJECT` to restrict the HAPI side of the pair. Do not accept identifiers, roles, or auth freshness from browser assertions. Enforce these checks at the proof-creation boundary, not just in page routing. Deny when the private secrets/approval, session freshness, or exact binding cannot be verified.
+
+- In standalone mode, direct the approved existing member to fresh Elite+ authentication with their existing method, not HAPI SSO. Require server-verifiable successful reauthentication of that member, bound to the session making the proof request, at most **5 minutes** old when proof creation happens. A profile lookup, client timestamp, or token issuance time alone is not proof of reauthentication. Use supported Base44 server-side authentication or reauthentication evidence. If the deployed auth mode cannot supply this, report that precise blocker; do not publish or fall back to a normal long-lived session.
+- Once eligible, offer **Verify my HAPI ID by email**. Navigate the standalone tab to `https://id.hapiinc.com/authorize` using the query parameters below. The HAPI page accepts only fresh OTP authentication of the allowlisted registry subject and does not issue authorization codes, tokens, or a redirect to Base44.
+  - `client_id=eliteplus-web`, `response_type=code`, `scope=openid`
+  - `redirect_uri=https://app.base44.com/api/apps/6a89a92c780c9ffa5ba886bc/auth/sso/callback` (the registered value; it is validated, not visited)
+  - `code_challenge_method=S256`, `code_challenge=<base64url SHA-256 of a cryptographically random PKCE verifier>`, `nonce=<fresh cryptographically random base64url value>`. Do not retain the verifier: there is no code to redeem. Do not add `prompt`, `max_age`, or a provider hint.
+- After OTP, HAPI shows **Link your HAPI ID and Elite+ accounts**. The owner must explicitly click **I agree - link my HAPI ID and Elite+ accounts**. HAPI opens the new Base44 page as a popup. It uses `Cross-Origin-Opener-Policy: same-origin-allow-popups` on this screen only. Keep the approved Base44 page compatible with this opener (absent/default `unsafe-none` COOP on that document, no `noopener`, no redirect to a different auth origin in the popup). If fresh auth is missing in the popup, show instructions to close it and restart from the standalone route after reauthentication. Do not weaken the account or freshness checks to keep a popup working.
+
+## Browser and API contract
+
+The only HAPI origin is `https://id.hapiinc.com`. In the popup, check `event.origin === "https://id.hapiinc.com"` and `event.source === window.opener` for every inbound message. Bind one transaction per popup; ignore wrong versions, mismatched IDs, duplicates, and late messages. Always send to the exact HAPI origin, never `*`. Do not inspect opener cookies or call HAPI cross-origin.
+
+1. After server-side member/freshness checks pass, the popup sends `{ type: "hapi.eliteplus.ownership.ready.v1" }` to its opener. The HAPI screen calls its own authenticated `POST https://id.hapiinc.com/account/application-links/start` with JSON:
+   ```json
+   {"consent":true,"applicationId":"3e30e60d-b8c8-4b02-ab22-978f9785c0fc","clientId":"eliteplus-web"}
+   ```
+   HAPI requires a recent HAPI Email OTP session for that client, its HttpOnly session-bound CSRF cookie, and the canonical request origin. Success is `200` with `transactionId`, `nonce`, `hapiSubject` (registry UUID, **not** OIDC `sub`), `applicationId`, `clientId`, `audience` (`urn:hapi:application-account-link:complete`), and ISO `expiresAt` (5-minute transaction). HAPI sends `{ type: "hapi.eliteplus.ownership.transaction.v1", transaction: <that response> }` to its original Base44 popup at `https://waves-elite-sync.base44.app` only.
+2. Validate the received fields and expiry. Display the signed-in Elite+ account and explain that the action links it to the just-verified pilot HAPI ID without changing membership or subscriptions. Offer distinct **Link my existing accounts** and **Cancel** controls; no prechecked or automatic consent. Before issuing a proof, the server must have an explicit affirmative submission tied to the authenticated session, approved member, configured HAPI subject, transaction, nonce, application, and client. Retain the consent evidence with the private proof issuance record (no plaintext proof code). Do not issue from route load, an unauthenticated request, a stale session, or a client-only assertion. On cancellation after receiving the transaction, send `{ type: "hapi.eliteplus.ownership.cancel.v1", transactionId }`.
+3. Use the existing authenticated `POST https://waves-elite-sync.base44.app/functions/hapiOwnershipProofCreate` in that consent action. Keep its JSON shape unchanged:
+   ```json
+   {
+     "confirm": true,
+     "transaction_id": "<transactionId>",
+     "nonce": "<nonce>",
+     "hapi_subject": "<hapiSubject>",
+     "application_id": "3e30e60d-b8c8-4b02-ab22-978f9785c0fc",
+     "client_id": "eliteplus-web",
+     "transaction_expires_at": 1765377600000
+   }
+   ```
+   Replace the example timestamp with `Date.parse(transaction.expiresAt)` in milliseconds. Use `auth.me()` for the member, never pass `user_id`, email, or a member ID in this body. Success is `200` `{ proof_code, proof_id, expires_at }`: only `proof_code` (43 base64url characters) is handed back; honor the expiry (no more than 120 seconds or the transaction's remaining lifetime). If create fails, report it without fabricating a code or retrying.
+4. Send one `{ type: "hapi.eliteplus.ownership.proof.v1", transactionId, proofCode: proof_code }` to the verified HAPI opener and clear the local reference. HAPI itself calls same-origin `POST https://id.hapiinc.com/account/application-links/complete` with `{ "transactionId": "...", "ownershipProof": "..." }`. Success is `200` `{ link, created }` with the canonical active link. HAPI verifies and reconciles the signed result; **never call `hapiOwnershipProofExchange` in the browser or from the Base44 UI backend**. Keep the existing server-to-server exchange URL, directional signatures, issuer/audience checks, signed bindings, approval and pair rechecks, nonce replay guard, and atomic consumption unchanged.
+5. HAPI sends `{ type: "hapi.eliteplus.ownership.result.v1", transactionId, result }`, where `result` is `linked`, `cancelled`, `expired`, or `not_confirmed`. Require the pinned opener/origin and exact outstanding transaction. Show success only on `linked`; show cancelled/expired clearly, and direct `not_confirmed`, timeout, or a missing completion to the operator to verify the result before retrying. Do not automatically create another proof or repeat an ambiguous exchange. The browser receipt is not audit or entitlement authority.
+
+Keep transaction fields and the proof in memory on the browser side and transmit them only by the specified messages and HTTPS POST bodies. Never put them, session/CSRF tokens, bridge keys, or credentials in URLs, web storage, telemetry, logs, or chat. Do not add token storage or extract the native Base44 session token. Use no-store for sensitive backend responses and do not cache consent or proof responses.
+
+## Focused checks and release handoff
+
+In private development, test with synthetic identities and bridge fixtures: no proof before fresh authentication and affirmative consent; wrong member, lost approval, stale session, wrong HAPI subject, wrong application/client, changed nonce or expired transaction/proof denied; one correct consent creates one short-lived proof; direct issuance cannot bypass the guards; invalid origin/window/transaction and message replay cannot complete; a lost acknowledgement or rejected signature never causes retry or success. Exercise the popup in a real browser with the deployed-header configuration, including a severed opener and stale auth. Verify no unrelated members, approvals, links, or Commerce records change. Return the exact private page route, the real freshness mechanism, and focused results without secret values.
+
+Do not publish to production, issue a live proof, or enable public SSO during development. For release, coordinate one HAPI rollout with the pilot off and one Base44 publication of the restricted UI with the HAPI client still suspended. Only after both sides' private checks pass may the HAPI operator prepare the existing one-email grant, enable the restricted pilot, and temporarily install the approved redirect and activate the client. Attend one owner-authenticated, consented exchange. Verify one canonical HAPI link and `APPLICATION_OWNERSHIP_PROOF` audit entry, one Base44 consumption, and no unrelated entitlement change. Then suspend the client, restore its original empty redirect list, remove the grant, turn the flag off, verify the running config, and close temporary sessions. Preserve the resulting link and audit. Do not retry an ambiguous live exchange.

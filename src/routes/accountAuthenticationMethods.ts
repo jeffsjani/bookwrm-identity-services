@@ -577,6 +577,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 		});
 
 		app.post("/account/application-links/start", { bodyLimit: 4096 }, async (request, reply) => {
+				reply.header("Cache-Control", "no-store");
 				const context = await authenticate(request, reply, { mutation: true, stepUp: true, applicationLink: true });
 				if (!context) return reply;
 				const ceremony = deps().applicationAccountLinkCeremony;
@@ -616,6 +617,7 @@ export async function registerAccountAuthenticationMethodRoutes(
 		});
 
 		app.post("/account/application-links/complete", { bodyLimit: 12288 }, async (request, reply) => {
+				reply.header("Cache-Control", "no-store");
 				const context = await authenticate(request, reply, { mutation: true, stepUp: true, applicationLink: true });
 				if (!context) return reply;
 				const ceremony = deps().applicationAccountLinkCeremony;

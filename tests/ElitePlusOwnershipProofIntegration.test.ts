@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
+import { chromium } from "playwright";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { configuration } from "../src/config/ConfigurationService.js";
@@ -34,6 +35,7 @@ import {
 import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import { closePostgresPool } from "../src/identity/infrastructure/PostgresInfrastructure.js";
+import { elitePlusOwnershipPilotPage } from "../src/oidc/ElitePlusOwnershipPilotPage.js";
 import { HAPI_CSRF_HEADER, registerAccountAuthenticationMethodRoutes } from "../src/routes/accountAuthenticationMethods.js";
 import { ensureOidcTestEnvironment } from "./oidcTestHarness.js";
 
@@ -368,9 +370,98 @@ describe("Elite+ ownership-proof HAPI integration (synthetic only)", () => {
 				})).statusCode).toBe(403);
 			}
 			expect((await start(f, randomUUID())).statusCode).toBe(403);
+			expect((await f.app.inject({
+				method: "POST", url: "/account/application-links/start", headers: f.headers,
+				payload: { consent: false, applicationId: APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID }
+			})).statusCode).toBe(400);
 			expect((await start(f)).statusCode).toBe(200);
 		} finally { await f.app.close(); }
 	});
+
+	it("links once from the consenting browser through the pinned Elite+ popup", async () => {
+		const f = await fixture({ pilot: true });
+		const browser = await chromium.launch();
+		try {
+			const context = await browser.newContext();
+			await context.addCookies(f.headers.cookie.split("; ").map(cookie => {
+				const [name, value] = cookie.split("=");
+				return { name, value, url: OWNERSHIP_BRIDGE_ISSUER, httpOnly: true, secure: true };
+			}));
+			const base44 = "https://waves-elite-sync.base44.app";
+			const entry = `${OWNERSHIP_BRIDGE_ISSUER}/login/email/code`;
+			const rendered = elitePlusOwnershipPilotPage({ applicationId: APPLICATION_ID, clientId: ELITEPLUS_CLIENT_ID });
+			const requests: string[] = [];
+			await context.route("**/*", async route => {
+				const request = route.request();
+				const url = request.url();
+				if (url === entry) {
+					return route.fulfill({ contentType: "text/html", body: rendered.html, headers: {
+						"content-security-policy": rendered.contentSecurityPolicy,
+						"cross-origin-opener-policy": "same-origin-allow-popups",
+						"referrer-policy": "no-referrer"
+					} });
+				}
+				if (url === `${base44}/hapi-ownership-pilot`) return route.fulfill({ contentType: "text/html", body: "<title>Elite+ consent</title>" });
+				if (url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/start` ||
+						url === `${OWNERSHIP_BRIDGE_ISSUER}/account/application-links/complete`) {
+					const path = new URL(url).pathname;
+					requests.push(path);
+					const result = await f.app.inject({
+						method: "POST", url: path, headers: await request.allHeaders(), payload: request.postData() ?? undefined
+					});
+					return route.fulfill({ status: result.statusCode, contentType: "application/json", body: result.payload });
+				}
+				return route.abort();
+			});
+			const page = await context.newPage();
+			await page.goto(entry);
+			expect(requests).toEqual([]);
+			const opened = page.waitForEvent("popup");
+			await page.getByRole("button", { name: /I agree/ }).click();
+			const popup = await opened;
+			await popup.waitForLoadState();
+			expect(requests).toEqual([]);
+			await page.evaluate(origin => {
+				const data = { type: "hapi.eliteplus.ownership.ready.v1" };
+				window.postMessage(data, window.location.origin);
+				window.dispatchEvent(new MessageEvent("message", { origin, source: window, data }));
+			}, base44);
+			const handoff = await popup.evaluate(origin => new Promise<{ transactionId: string; hapiSubject: string }>(resolve => {
+				window.addEventListener("message", event => {
+					if (event.origin === origin && event.data.type === "hapi.eliteplus.ownership.transaction.v1") resolve(event.data.transaction);
+				});
+				window.opener.postMessage({ type: "hapi.eliteplus.ownership.ready.v1" }, origin);
+			}), OWNERSHIP_BRIDGE_ISSUER);
+			expect(handoff.hapiSubject).toBe(f.subjectId);
+			expect(requests).toEqual(["/account/application-links/start"]);
+			const transaction = (await f.transactions.findById(handoff.transactionId))!;
+			expect(transaction.consentGiven).toBe(true);
+			const proofCode = f.bridge.issue({ userId: OWNER_ID }, transaction);
+			const reconcile = vi.spyOn(f.registryLinks, "reconcile");
+			const receipt = await popup.evaluate(({ origin, transactionId, proofCode }) => new Promise<string>(resolve => {
+				window.addEventListener("message", event => {
+					if (event.origin === origin && event.data.type === "hapi.eliteplus.ownership.result.v1" &&
+							event.data.transactionId === transactionId) resolve(event.data.result);
+				});
+				const proof = { type: "hapi.eliteplus.ownership.proof.v1", transactionId, proofCode };
+				window.opener.postMessage({ ...proof, transactionId: "unrelated-transaction" }, origin);
+				window.opener.postMessage({ ...proof, proofCode: proofCode + "\n" }, origin);
+				window.opener.postMessage(proof, origin);
+				window.opener.postMessage(proof, origin);
+			}), { origin: OWNERSHIP_BRIDGE_ISSUER, transactionId: handoff.transactionId, proofCode });
+			expect(receipt).toBe("linked");
+			expect(await page.getByRole("status").textContent()).toContain("accounts are linked");
+			expect(requests).toEqual(["/account/application-links/start", "/account/application-links/complete"]);
+			expect(f.bridge.calls).toHaveLength(1);
+			expect(reconcile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+				evidence: { authority: "APPLICATION_OWNERSHIP_PROOF", clientId: ELITEPLUS_CLIENT_ID,
+					requestId: handoff.transactionId, authenticationMethod: "HAPI_EMAIL" }
+			}));
+			expect(await f.registryLinks.find(APPLICATION_ID, OWNER_ID)).toMatchObject({
+				identitySubjectId: f.subjectId, status: "active"
+			});
+		} finally { await browser.close(); await f.app.close(); }
+	}, 15000);
 
 	it("will not reconcile a different Base44 member even with a valid signed proof", async () => {
 		const f = await fixture({ pilot: true });
