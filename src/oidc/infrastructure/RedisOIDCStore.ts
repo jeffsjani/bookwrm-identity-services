@@ -15,6 +15,7 @@ type AccessTokenRecord = {
 		issuer?: string;
 		authenticationMethod?: OIDCAuthorizationCode["authenticationMethod"];
 		authenticatedAt?: string;
+		sandboxLease?: string;
 };
 
 type RefreshTokenRecord = {

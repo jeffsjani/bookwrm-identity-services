@@ -6,6 +6,7 @@ import { recordIssuerAccepted, resolveConfiguredIssuer } from "../config/IssuerP
 import type { RedisOIDCStore } from "../oidc/infrastructure/RedisOIDCStore.js";
 import type { AccessTokenRecord } from "../oidc/infrastructure/RedisOIDCStore.js";
 import { clearPrivateIDBrowserReturn, PRIVATEID_BROWSER_RETURN_COOKIE } from "../privateid/PrivateIDSessionStore.js";
+import { SANDBOX_CLIENT_ID } from "../identity/SandboxLease.js";
 
 export async function registerHapiFaceEnrollmentRoutes(app: FastifyInstance,
 	service: Pick<HapiFaceEnrollmentService, "start" | "status" | "acceptConsent" | "capabilityStatus">,
@@ -18,7 +19,8 @@ export async function registerHapiFaceEnrollmentRoutes(app: FastifyInstance,
 		const token = await tokens.getAccessTokenRecord(authorization.slice(7).trim());
 		// V2-E Stage 0: access tokens are issuer-bound; tokens minted by another issuer
 		// environment are never accepted here.
-		if (!token || !recordIssuerAccepted(token.issuer, resolveConfiguredIssuer())) {
+		// Sandbox tokens are lease-bound and valid only at UserInfo.
+		if (!token || !recordIssuerAccepted(token.issuer, resolveConfiguredIssuer()) || token.clientId === SANDBOX_CLIENT_ID) {
 			throw new FaceEnrollmentError("UNAUTHORIZED", 401);
 		}
 		return token;

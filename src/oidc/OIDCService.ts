@@ -27,6 +27,7 @@ import { identityCache } from "../cache/IdentityCache.js";
 import { identityRegistry } from "../identity/IdentityRegistry.js";
 import { PasskeyAuthenticationRejected, PostgresPasskeyCredentialRepository } from "../identity/PostgresPasskeyCredentialRepository.js";
 import { resolveRegisteredClient, requireApplicationMethod, type H1ClientAuthority } from "../identity/H1ClientAuthority.js";
+import { SANDBOX_CLIENT_ID, requireSandboxLease, requireSandboxLeaseBinding, sandboxLeaseBinding } from "../identity/SandboxLease.js";
 import { inMemoryApplicationRepository } from "../identity/InMemoryApplicationRepository.js";
 import { inMemoryTenantRepository } from "../identity/InMemoryTenantRepository.js";
 import { PostgresApplicationRepository } from "../identity/PostgresApplicationRepository.js";
@@ -339,7 +340,8 @@ export class OIDCService {
 
 				const issuer = this.resolveIssuer();
 				const pilot = this.elitePlusOwnershipPilot;
-				const clients = (await this.configureClients()).filter(client => !pilot || client.client_id !== pilot.clientId);
+				const clients = (await this.configureClients()).filter(client =>
+						client.client_id !== SANDBOX_CLIENT_ID && (!pilot || client.client_id !== pilot.clientId));
 				const signingKeys = await this.keyRotationService.getSigningKeys();
 				const pkce = this.configurePKCE();
 				const claims = this.configureClaims();
@@ -357,6 +359,7 @@ export class OIDCService {
 						}
 
 						find<T>(id: string): Promise<T | undefined> {
+								if (this.name === "Client" && id === SANDBOX_CLIENT_ID) return Promise.resolve(undefined);
 								return adapterBackend.find<T>(`${this.name}:${id}`);
 						}
 
@@ -466,6 +469,9 @@ export class OIDCService {
 										error = "client_id is required";
 										return { error: "invalid_request", error_description: "client_id is required" };
 								}
+								if (clientId === SANDBOX_CLIENT_ID && request.method !== "GET") {
+										return reply.code(403).send({ error: "unauthorized_client" });
+								}
 								if (!redirectUri) {
 										reply.code(400);
 										error = "redirect_uri is required";
@@ -561,6 +567,9 @@ export class OIDCService {
 												error_description: "Only code_challenge_method=S256 is supported"
 										};
 								}
+								if (clientId === SANDBOX_CLIENT_ID && (!codeChallenge || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge))) {
+										return reply.code(400).send({ error: "invalid_request" });
+								}
 
 								// V2-B nonce policy: every HAPI ID transaction binds the ID Token to the client's
 								// nonce, and the token endpoint has always rejected codes without one. Enforcing the
@@ -616,7 +625,8 @@ export class OIDCService {
 										scope: query.scope ?? "",
 										nonce: query.nonce ?? "",
 										codeChallenge: codeChallenge ?? "",
-										state: query.state
+										state: query.state,
+										...(clientId === SANDBOX_CLIENT_ID ? { sandboxLease: sandboxLeaseBinding(clientId) } : {})
 								};
 								if (emailResult && this.emailAuthentication) {
 										await requireApplicationMethod(clientId, this.clientAuthority, "HAPI_EMAIL");
@@ -731,6 +741,14 @@ export class OIDCService {
 
 								// Release Patch 6.1: resolve current claims live from the Identity Registry, not from the access token record.
 								const currentClaims = await this.resolveCurrentClaims(tokenRecord.sub);
+								try {
+										await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, currentClaims);
+										requireSandboxLeaseBinding(clientId, tokenRecord.sandboxLease);
+								} catch (err) {
+										if (!(err instanceof VerificationError)) throw err;
+										error = "Client is not active";
+										return reply.code(401).send({ error: "invalid_token" });
+								}
 								const userInfoResponse = {
 										sub: tokenRecord.sub,
 										...(currentClaims.email !== undefined ? { email: currentClaims.email } : {}),
@@ -795,6 +813,9 @@ export class OIDCService {
 										reply.code(400);
 										error = "Client is restricted to the ownership pilot";
 										return { error: "unauthorized_client", error_description: error };
+								}
+								if (clientId === SANDBOX_CLIENT_ID && grantType !== "authorization_code") {
+										return reply.code(400).send({ error: "unauthorized_client" });
 								}
 
 								// HAPI ID V2-C: grant_type=refresh_token exists ONLY behind the default-off
@@ -863,6 +884,7 @@ export class OIDCService {
 										error = "client_id does not match code";
 										return { error: "invalid_client", error_description: "client_id does not match code" };
 								}
+								requireSandboxLeaseBinding(clientId, codeRecord.sandboxLease);
 
 								if (codeRecord.redirectUri !== redirectUri) {
 										reply.code(400);
@@ -1022,6 +1044,7 @@ export class OIDCService {
 									nonce: codeRecord.nonce,
 									scope: codeRecord.scope,
 									issuer,
+									...(codeRecord.sandboxLease ? { sandboxLease: codeRecord.sandboxLease } : {}),
 									...(codeRecord.authenticationMethod ? {
 										authenticationMethod: codeRecord.authenticationMethod,
 										authenticatedAt: codeRecord.authenticatedAt
@@ -1052,6 +1075,8 @@ export class OIDCService {
 							exp: now + 300
 						});
 
+							await this.requireSandboxSubject(clientId, codeRecord.userSub, codeRecord.authenticationMethod, currentClaims);
+							requireSandboxLeaseBinding(clientId, codeRecord.sandboxLease);
 							reply.code(200);
 							this.metrics.tokensIssued += 1;
 							return {
@@ -1318,12 +1343,29 @@ export class OIDCService {
 				return randomBytes(32).toString("base64url");
 		}
 
+		private async requireSandboxSubject(clientId: string, subjectId: string,
+				method: AuthenticatedUser["authenticationMethod"],
+				claims?: { email?: string; emailVerified?: boolean }): Promise<void> {
+				if (clientId !== SANDBOX_CLIENT_ID) return;
+				const registered = await resolveRegisteredClient(clientId, this.clientAuthority);
+				const subject = await identityRegistry.findByOidcSubject(subjectId);
+				if (method !== "HAPI_EMAIL" || !subject || subject.status !== "ACTIVE" ||
+						subject.primaryProvider !== "HAPI_EMAIL" || !subject.email || subject.emailVerified !== true ||
+						subject.email !== subject.primaryProviderSubject ||
+						(claims && (claims.email !== subject.email || claims.emailVerified !== true))) {
+						throw new VerificationError("UNAUTHORIZED", 401);
+				}
+				requireSandboxLease(clientId, registered.application.id, registered.tenant.id, subject.email);
+		}
+
 		private async issueAuthorizationRedirect(user: AuthenticatedUser, context: PendingAuthorizationContext): Promise<string> {
 				if (context.clientId === this.elitePlusOwnershipPilot?.clientId) {
 						throw new VerificationError("UNAUTHORIZED", 403);
 				}
 				await requireApplicationMethod(context.clientId, this.clientAuthority,
 						this.applicationMethodFor(user.authenticationMethod));
+				await this.requireSandboxSubject(context.clientId, user.sub, user.authenticationMethod);
+				requireSandboxLeaseBinding(context.clientId, context.sandboxLease);
 				const authorizationCode = this.createAuthorizationCode();
 
 				// Release Patch 6.1: the code carries only stable protocol fields (sub/client/nonce/scope/PKCE/expiration);
@@ -1338,12 +1380,15 @@ export class OIDCService {
 						userId: user.id,
 						userSub: user.sub,
 						issuer: this.resolveIssuer(),
+						...(context.sandboxLease ? { sandboxLease: context.sandboxLease } : {}),
 						...(user.authenticationMethod ? {
 							authenticationMethod: user.authenticationMethod,
 							authenticatedAt: user.authenticatedAt
 						} : {}),
 						...(user.passkeyCredentialId ? { passkeyCredentialId: user.passkeyCredentialId } : {})
 				});
+				await this.requireSandboxSubject(context.clientId, user.sub, user.authenticationMethod);
+				requireSandboxLeaseBinding(context.clientId, context.sandboxLease);
 
 				const redirectTarget = new URL(context.redirectUri);
 				redirectTarget.searchParams.set("code", authorizationCode);
@@ -1542,6 +1587,20 @@ export class OIDCService {
 								return null;
 						}
 						const pilot = this.elitePlusOwnershipPilot;
+						if (interaction.clientId === SANDBOX_CLIENT_ID) {
+								if (!OWNERSHIP_PILOT_LOGIN_ROUTES.has(routeLabel)) {
+										reply.code(403).send({ error: "unauthorized_client" });
+										return null;
+								}
+								try {
+										await resolveRegisteredClient(interaction.clientId, this.clientAuthority);
+										requireSandboxLeaseBinding(interaction.clientId, interaction.authorization.sandboxLease);
+								} catch (error) {
+										if (!(error instanceof VerificationError)) throw error;
+										expired(reply);
+										return null;
+								}
+						}
 						if (pilot && interaction.clientId === pilot.clientId &&
 								(!OWNERSHIP_PILOT_LOGIN_ROUTES.has(routeLabel) ||
 										interaction.binding?.applicationId !== pilot.applicationId ||
@@ -1570,7 +1629,8 @@ export class OIDCService {
 				const renderChooser = async (request: FastifyRequest, reply: FastifyReply, interaction: AuthorizationInteraction,
 						status = 200, errorMessage?: string) => {
 						const registration = await resolveRegisteredClient(interaction.clientId, this.clientAuthority);
-						const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId;
+						const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId ||
+								interaction.clientId === SANDBOX_CLIENT_ID;
 						const externalAllowed = !pilot && registration.application.allowedAuthenticationMethods.includes("EXTERNAL_OIDC");
 						const continuation = pilot ? null : await this.detectSessionContinuation(request);
 						const premium = featureFlags.isMagicalLoginUiEnabled();
@@ -2043,8 +2103,11 @@ export class OIDCService {
 												csrf: interaction.csrf,
 												error: "Enter a valid email address." }));
 								}
+								requireSandboxLease(interaction.clientId, authority.context.applicationId ?? "",
+										authority.context.tenantId, email.data);
 								const started = await this.emailAuthentication!.interactive!.start(authority, email.data,
-										connectingApple(interaction) || interaction.clientId === this.elitePlusOwnershipPilot?.clientId
+										connectingApple(interaction) || interaction.clientId === this.elitePlusOwnershipPilot?.clientId ||
+												interaction.clientId === SANDBOX_CLIENT_ID
 												? { authenticationOnly: true } : undefined);
 								if (!await this.interactions.save(loaded.handle, { ...interaction,
 									email: { challengeId: started.challengeId, mode: started.mode } })) {
@@ -2141,7 +2204,7 @@ export class OIDCService {
 								}
 								const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId
 										? this.elitePlusOwnershipPilot : undefined;
-								if ((pilot && mode !== "AUTHENTICATION") ||
+								if (((pilot || interaction.clientId === SANDBOX_CLIENT_ID) && mode !== "AUTHENTICATION") ||
 										(connectingApple(interaction) && mode === "REGISTRATION")) throw new EmailAuthenticationError();
 								const code = typeof loaded.body.code === "string" && loaded.body.code.length <= 128 ? loaded.body.code.trim() : "";
 								const interactive = this.emailAuthentication!.interactive!;
@@ -2171,7 +2234,7 @@ export class OIDCService {
 								};
 								const linkConflict = () => send(reply, 409, messagePage({ title: "Apple sign-in could not be connected",
 										message: "This sign-in could not be connected to your account. Start again or contact support." }));
-								if (!pilot && await passkeyOffered(interaction)) {
+								if (!pilot && interaction.clientId !== SANDBOX_CLIENT_ID && await passkeyOffered(interaction)) {
 										const principal = verification.mode === "REGISTRATION" ? verification.principal
 												: await interactive.consumeResult(authority, verification.authenticationResult);
 										const offered = await this.interactions.offerPasskeyEnrollment(loaded.handle, interaction, principal);
@@ -2213,12 +2276,14 @@ export class OIDCService {
 									authenticationMethod: "email"
 								});
 								const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
-								logLogin(request, "universal_login_email", consumed, startedAt, true, "", principal.id);
-								logUniversalLoginDiagnostic(app, { event: "UNIVERSAL_LOGIN_OIDC_REDIRECT_ISSUED", route: "POST /login/email/code",
-										clientId: interaction.clientId, correlationId, authenticationMethod: "email", httpStatus: 303 });
 								const cookies = [this.interactionCookie(null)];
 								const sessionCookie = await this.maybeEstablishSession(request, principal, interaction.clientId);
 								if (sessionCookie) cookies.push(...sessionCookie);
+								await this.requireSandboxSubject(interaction.clientId, principal.sub, principal.authenticationMethod);
+								requireSandboxLeaseBinding(interaction.clientId, consumed.authorization.sandboxLease);
+								logLogin(request, "universal_login_email", consumed, startedAt, true, "", principal.id);
+								logUniversalLoginDiagnostic(app, { event: "UNIVERSAL_LOGIN_OIDC_REDIRECT_ISSUED", route: "POST /login/email/code",
+										clientId: interaction.clientId, correlationId, authenticationMethod: "email", httpStatus: 303 });
 								reply.header("Set-Cookie", cookies);
 								return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer").redirect(redirect, 303);
 						} catch (error) {
@@ -3028,6 +3093,7 @@ export class OIDCService {
 		}
 
 		private clientRequiresPkce(client: OIDCClient): boolean {
+				if (client.client_id === SANDBOX_CLIENT_ID) return true;
 				if (this.clientTokenEndpointAuthMethod(client) === "none") {
 						return true;
 				}

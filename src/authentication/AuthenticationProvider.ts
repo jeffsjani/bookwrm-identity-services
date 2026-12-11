@@ -23,6 +23,7 @@ export type PendingAuthorizationContext = {
 		nonce: string;
 		codeChallenge: string;
 		state?: string;
+		sandboxLease?: string;
 };
 
 export type AsyncAuthenticationSession = {

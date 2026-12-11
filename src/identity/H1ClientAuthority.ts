@@ -5,6 +5,7 @@ import type { TenantRepository } from "./TenantRepository.js";
 import { VerificationError, type VerificationContext } from "../email/VerificationChallenge.js";
 import { verifyOIDCClientSecret } from "../security/OIDCClientSecret.js";
 import type { AuthenticationMethod } from "../models/Application.js";
+import { SANDBOX_CLIENT_ID, requireSandboxLease } from "./SandboxLease.js";
 
 export interface H1ClientAuthority {
 	clients: Pick<OIDCClientRepository, "findByClientId">;
@@ -25,6 +26,7 @@ export async function resolveRegisteredClient(clientId: string, authority: H1Cli
 	if (!application || application.status !== "active" || !tenant || tenant.status !== "active") {
 		throw new VerificationError("UNAUTHORIZED", 401);
 	}
+	requireSandboxLease(clientId, application.id, tenant.id);
 	return { client, application, tenant };
 }
 
@@ -46,6 +48,7 @@ export async function authorizeH1Client(request: FastifyRequest, authority: H1Cl
 		clientId = decodeURIComponent(decoded.slice(0, separator).replace(/\+/g, " "));
 		secret = decodeURIComponent(decoded.slice(separator + 1).replace(/\+/g, " "));
 	} catch { throw new VerificationError("UNAUTHORIZED", 401); }
+	if (clientId === SANDBOX_CLIENT_ID) throw new VerificationError("UNAUTHORIZED", 401);
 	const client = await authority.clients.findByClientId(clientId);
 	const matches = client ? await verifyOIDCClientSecret(client.clientSecret, secret) : false;
 	if (!client || !client.clientSecret || client.tokenEndpointAuthMethod === "none" || !matches) throw new VerificationError("UNAUTHORIZED", 401);

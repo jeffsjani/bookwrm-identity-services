@@ -7,6 +7,7 @@ import type { RegistrationContext } from "../registration/RegistrationTypes.js";
 import { RegistrationError } from "../registration/RegistrationTypes.js";
 import type { RegistrationService } from "../registration/RegistrationService.js";
 import { verifyOIDCClientSecret } from "../security/OIDCClientSecret.js";
+import { SANDBOX_CLIENT_ID } from "../identity/SandboxLease.js";
 
 // Keeps H3's certified authorization policy unchanged; H2/H4 use the equivalent shared H1 helper.
 export interface H1ClientAuthority {
@@ -27,6 +28,7 @@ async function authorize(request: FastifyRequest, authority: H1ClientAuthority):
 		clientId = decodeURIComponent(decoded.slice(0, separator).replace(/\+/g, " "));
 		secret = decodeURIComponent(decoded.slice(separator + 1).replace(/\+/g, " "));
 	} catch { throw new RegistrationError("UNAUTHORIZED", 401); }
+	if (clientId === SANDBOX_CLIENT_ID) throw new RegistrationError("UNAUTHORIZED", 401);
 	const client = await authority.clients.findByClientId(clientId);
 	const matches = client ? await verifyOIDCClientSecret(client.clientSecret, secret) : false;
 	if (!client || client.status !== "active" || !client.clientSecret || client.tokenEndpointAuthMethod === "none" || !matches) {
