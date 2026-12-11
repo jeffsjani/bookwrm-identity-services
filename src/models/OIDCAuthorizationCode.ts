@@ -17,4 +17,5 @@ export type OIDCAuthorizationCode = {
 		authenticationMethod?: "HAPI_EMAIL" | "PRIVATEID_FACE" | "APPLE" | "GOOGLE" | "PASSKEY";
 		passkeyCredentialId?: string;
 		authenticatedAt?: string;
+		sandboxLease?: string;
 };

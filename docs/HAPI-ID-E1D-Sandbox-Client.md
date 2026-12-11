@@ -9,7 +9,35 @@ The operator confirms this against Base44's app-level SSO settings before provis
 
 It is a separate application (slug `eliteplus-sso-sandbox`, key `ELITEPLUS_SSO_SANDBOX`, own UUID) in the `eliteplus-sports` tenant. The `eliteplus-web` client is never read for change or modified; provisioning refuses any difference in existing rows.
 
-## Deployment plan (each step separately approved)
+## Server-enforced test lease
+
+The sandbox client is denied unless it is active and has an enabled, single-email
+application grant for its registered tenant. Set `HAPI_SSO_SANDBOX_STARTS_AT` to
+the UTC instant activation preparation starts and `HAPI_SSO_SANDBOX_EXPIRES_AT`
+to a fixed UTC instant no more than 25 minutes later. Both use ISO 8601 UTC
+(`YYYY-MM-DDTHH:mm:ss[.sss]Z`). Missing, invalid, future-starting, overlong, or
+expired leases fail closed. Changing a lease invalidates its outstanding
+interactions, authorization codes and sandbox UserInfo access tokens.
+
+Deploy the reviewed guard with the sandbox suspended and lease unset first; verify
+all traffic is on the guarded revision before activation. With separate approval,
+record the start and deadline, configure the one-email grant and fixed lease, and
+wait for the guarded deployment to become healthy. Activate only the sandbox,
+verify the grant, client, PKCE S256 authorization probe and remaining time. Report
+open only if at least 15 minutes remain; otherwise suspend and remove the grant.
+Never extend an existing lease automatically. On explicit completion or expiry,
+suspend the client, remove the grant, revoke relevant sessions and verify health
+and B3. A local watchdog is cleanup assistance, not the expiration enforcement.
+The deadline blocks new sandbox authorization codes, token responses and UserInfo;
+it does not itself revoke previously issued JWTs. Before rolling back to a revision
+without the guard, suspend the sandbox and remove the grant; never roll back while
+the sandbox is active.
+
+The sandbox uses the interactive email flow only. Direct client-authenticated
+email/registration APIs and the alternate provider are unavailable to this client.
+No other client is subject to the lease.
+
+## Historical provisioning plan (not the B4A activation procedure)
 1. Merge PR #4 (deploys `release/hapi-id-production`). Additive: env parsing, registration audit writes, scripts that do not run at deploy. Rollback: revert the merge; the variable below is then ignored-safe to remove first.
 2. Set `HAPI_EMAIL_APPLICATION_ALLOWLISTS=[{"applicationId":"<sandbox app uuid>","tenantId":"<tenant uuid>","emails":["<approved test address>"],"enabled":true}]` on `bookwrm-identity-services`. Pilot variables unchanged. A malformed value fails startup, so validate it with the plan-only parser first.
 3. Provision while suspended: plan-only `node scripts/provision-eliteplus-web.mjs --profile eliteplus-sso-sandbox --tenant-id <uuid> --application-id <uuid>`; then `--execute` with the `HAPI_APP_PROVISIONING_*` target variables and the secret on stdin. Verify `/authorize` is rejected while suspended.

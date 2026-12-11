@@ -14,6 +14,7 @@ import { InMemoryRegistrationRepository } from "../src/registration/InMemoryRegi
 import { RegistrationService } from "../src/registration/RegistrationService.js";
 import { registerRegistrationRoutes } from "../src/routes/registration.js";
 import { hashOIDCClientSecret } from "../src/security/OIDCClientSecret.js";
+import { SANDBOX_CLIENT_ID } from "../src/identity/SandboxLease.js";
 
 async function apiFixture() {
 	const challenges = new InMemoryVerificationChallengeRepository();
@@ -53,6 +54,18 @@ async function apiFixture() {
 }
 
 describe("H3 HTTP /v1/registration/complete", () => {
+	it("rejects sandbox registration without consuming the verified evidence", async () => {
+		const { app, headers, verifiedChallenge, clients } = await apiFixture();
+		try {
+			const verificationId = await verifiedChallenge("person@example.com");
+			const original = (await clients.findByClientId("client"))!;
+			await clients.upsert({ ...original, id: randomUUID(), clientId: SANDBOX_CLIENT_ID });
+			const request = { method: "POST" as const, url: "/v1/registration/complete", payload: { verificationId } };
+			expect((await app.inject({ ...request, headers: headers(SANDBOX_CLIENT_ID) })).statusCode).toBe(401);
+			expect((await app.inject({ ...request, headers: headers() })).statusCode).toBe(200);
+		} finally { await app.close(); }
+	});
+
 	it("rejects a suspended client without consuming its verified registration evidence", async () => {
 		const { app, headers, verifiedChallenge, clients } = await apiFixture();
 		try {

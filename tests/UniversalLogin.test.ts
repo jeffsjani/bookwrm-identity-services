@@ -34,6 +34,7 @@ import { HapiFaceEnrollmentService } from "../src/authenticators/HapiFaceEnrollm
 import { getRedisClient, oidcRedisKey } from "../src/oidc/infrastructure/RedisInfrastructure.js";
 import * as redisInfrastructure from "../src/oidc/infrastructure/RedisInfrastructure.js";
 import { OIDCRateLimiter } from "../src/oidc/infrastructure/OIDCRateLimiter.js";
+import { RedisOIDCProviderAdapter } from "../src/oidc/infrastructure/RedisOIDCProviderAdapter.js";
 import { ensureOidcTestEnvironment, pkceChallengeFromVerifier } from "./oidcTestHarness.js";
 import { diagnosticCorrelationId } from "../src/oidc/UniversalLoginDiagnostics.js";
 import { InMemoryIdentitySubjectRepository } from "../src/identity/InMemoryIdentitySubjectRepository.js";
@@ -45,6 +46,7 @@ import { registerPathOnlyNotFoundHandler, serializeRequestForLog } from "../src/
 import { PostgresPasskeyCredentialRepository } from "../src/identity/PostgresPasskeyCredentialRepository.js";
 import { PostgresIdentitySubjectRepository } from "../src/identity/PostgresIdentitySubjectRepository.js";
 import { ELITEPLUS_CLIENT_ID } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
+import { SANDBOX_CLIENT_ID } from "../src/identity/SandboxLease.js";
 import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
 import type { AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
@@ -238,7 +240,10 @@ async function beginInteraction(f: Pick<Fixture, "app">, verifier: string, overr
 	expect(handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
 	const chooser = await f.app.inject({ method: "GET", url: "/login", headers: { cookie: `${COOKIE}=${handle}` } });
 	expect(chooser.statusCode).toBe(200);
-	return { authorize, handle, chooser, csrf: csrfFrom(chooser.body), cookie: { cookie: `${COOKIE}=${handle}` } };
+	const csrfPage = overrides.client_id === SANDBOX_CLIENT_ID
+		? await f.app.inject({ method: "GET", url: "/login/email", headers: { cookie: `${COOKIE}=${handle}` } })
+		: chooser;
+	return { authorize, handle, chooser, csrf: csrfFrom(csrfPage.body), cookie: { cookie: `${COOKIE}=${handle}` } };
 }
 
 async function startEmail(f: Fixture, interaction: Awaited<ReturnType<typeof beginInteraction>>, email: string) {
@@ -561,6 +566,14 @@ describe("H6 Universal Login", () => {
 		const redirectUri = `https://synthetic-rp.example/${clientId}/callback`;
 		const f = await emailFixture({ clientId, redirectUri });
 		try {
+			if (clientId === SANDBOX_CLIENT_ID) {
+				const now = Date.now();
+				vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", new Date(now - 1000).toISOString());
+				vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", new Date(now + 60000).toISOString());
+				vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
+					applicationId: f.applicationId, tenantId: f.tenantId, emails: [KNOWN_EMAIL], enabled: true
+				}]));
+			}
 			const application = await f.h1.applications.findById(f.applicationId);
 			await f.h1.applications.upsert({ ...application!, allowedAuthenticationMethods: ["HAPI_EMAIL"] });
 			for (const ui of [false, true]) {
@@ -1334,6 +1347,259 @@ describe("H6 Universal Login", () => {
 			expect(decodeJwt(token.json().id_token)).toMatchObject({ sub: f.subject.oidcSubject, amr: ["email"], nonce: "post-nonce" });
 			expect(f.provider.beginAsyncAuthentication).not.toHaveBeenCalled();
 		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+});
+
+describe("sandbox lease", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		setFlag(undefined);
+		vi.restoreAllMocks();
+	});
+
+	function lease(f: Fixture, start: number, end: number) {
+		vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", new Date(start).toISOString());
+		vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", new Date(end).toISOString());
+		vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
+			applicationId: f.applicationId, tenantId: f.tenantId, emails: [KNOWN_EMAIL], enabled: true
+		}]));
+	}
+
+	it("fails closed for missing, invalid, expired or overlong leases, suspension, bad grants and PKCE", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const query = (overrides: Record<string, string> = {}) =>
+			`/authorize?${authorizeQuery("sandbox-verifier-" + randomUUID(), { client_id: SANDBOX_CLIENT_ID, ...overrides })}`;
+		try {
+			vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", "");
+			vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", "");
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			lease(f, now - 1000, now + 60000);
+			vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", "not-a-date");
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", "2026-02-31T00:00:00Z");
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			lease(f, now - 60000, now);
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			lease(f, now - 1000, now + 25 * 60000);
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			lease(f, now - 1000, now + 25 * 60000 - 1000);
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(302);
+			lease(f, now - 1000, now + 60000);
+			const client = (await f.h1.clients.findByClientId(SANDBOX_CLIENT_ID))!;
+			await f.h1.clients.upsert({ ...client, status: "suspended" });
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			await f.h1.clients.upsert({ ...client, status: "active" });
+			vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
+				applicationId: randomUUID(), tenantId: f.tenantId, emails: [KNOWN_EMAIL], enabled: true
+			}]));
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
+				applicationId: f.applicationId, tenantId: f.tenantId, emails: [KNOWN_EMAIL, "other@example.com"], enabled: true
+			}]));
+			expect((await f.app.inject({ method: "GET", url: query() })).statusCode).toBe(400);
+			lease(f, now - 1000, now + 60000);
+			expect((await f.app.inject({ method: "GET", url: query({ code_challenge: "" }) })).statusCode).toBe(400);
+			expect((await f.app.inject({ method: "GET", url: query({ code_challenge_method: "plain" }) })).statusCode).toBe(400);
+			expect((await f.app.inject({ method: "GET", url: query({ code_challenge: "invalid" }) })).statusCode).toBe(400);
+			const interaction = await beginInteraction(f, "sandbox-valid-verifier-123", { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, interaction, "other@example.com")).statusCode).toBe(400);
+			expect(f.delivery.messages).toHaveLength(0);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("allows the approved email and denies a pending interaction, code, and userinfo after expiry", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		try {
+			const completedVerifier = "sandbox-completed-" + randomUUID();
+			const completed = await beginInteraction(f, completedVerifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, completed, KNOWN_EMAIL)).statusCode).toBe(303);
+			const done = await submitCode(f, completed, f.delivery.messages.at(-1)!.code);
+			expect(done.statusCode, done.body).toBe(303);
+			const token = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: completedVerifier } });
+			expect(token.statusCode, token.body).toBe(200);
+			expect((await f.app.inject({ method: "GET", url: "/userinfo",
+				headers: { authorization: `Bearer ${token.json().access_token}` } })).statusCode).toBe(200);
+
+			const pendingVerifier = "sandbox-pending-" + randomUUID();
+			const pending = await beginInteraction(f, pendingVerifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, pending, KNOWN_EMAIL)).statusCode).toBe(303);
+			const pendingCode = await submitCode(f, pending, f.delivery.messages.at(-1)!.code);
+			expect(pendingCode.statusCode).toBe(303);
+			const oldVerifier = "sandbox-old-" + randomUUID();
+			const oldInteraction = await beginInteraction(f, oldVerifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, oldInteraction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const oldCode = await submitCode(f, oldInteraction, f.delivery.messages.at(-1)!.code);
+			expect(oldCode.statusCode).toBe(303);
+			const ongoing = await beginInteraction(f, "sandbox-ongoing-" + randomUUID(), { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, ongoing, KNOWN_EMAIL)).statusCode).toBe(303);
+			const otp = f.delivery.messages.at(-1)!.code;
+			now += 30000;
+			expect((await submitCode(f, ongoing, otp)).statusCode).not.toBe(303);
+			const lateToken = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(pendingCode.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: pendingVerifier } });
+			expect(lateToken.statusCode).toBe(400);
+			expect((await f.app.inject({ method: "GET", url: "/userinfo",
+				headers: { authorization: `Bearer ${token.json().access_token}` } })).statusCode).toBe(401);
+			lease(f, now, now + 30000);
+			expect((await submitCode(f, ongoing, otp)).statusCode).not.toBe(303);
+			expect((await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(oldCode.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: oldVerifier } })).statusCode).toBe(400);
+			expect((await f.app.inject({ method: "GET", url: "/userinfo",
+				headers: { authorization: `Bearer ${token.json().access_token}` } })).statusCode).toBe(401);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("does not issue a token when the lease expires during exchange", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		try {
+			const verifier = "sandbox-race-" + randomUUID();
+			const interaction = await beginInteraction(f, verifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const done = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+			expect(done.statusCode).toBe(303);
+			f.lookup.mockImplementation(async sub => {
+				now += 30000;
+				return f.subjects.findByOidcSubject(sub);
+			});
+			const response = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: verifier } });
+			expect(response.statusCode).toBe(400);
+			expect(response.body).not.toContain("access_token");
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("does not return an authorization code when the lease expires during OTP verification", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		try {
+			const interaction = await beginInteraction(f, "sandbox-otp-race-" + randomUUID(), { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const establish = vi.mocked(f.repository.establish).getMockImplementation()!;
+			vi.mocked(f.repository.establish).mockImplementationOnce(async (...args) => {
+				const result = await establish(...args);
+				now += 30000;
+				return result;
+			});
+			const response = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+			expect(response.statusCode).not.toBe(303);
+			expect(response.headers.location).toBeUndefined();
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("rejects a bad verifier and a removed grant when exchanging a code", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		try {
+			for (const scenario of ["bad-pkce", "removed-grant"] as const) {
+				const verifier = "sandbox-exchange-" + randomUUID();
+				const interaction = await beginInteraction(f, verifier, { client_id: SANDBOX_CLIENT_ID });
+				expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+				const done = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+				expect(done.statusCode).toBe(303);
+				if (scenario === "removed-grant") vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", "[]");
+				const response = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+					payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+						redirect_uri: REDIRECT, code_verifier: scenario === "bad-pkce" ? "wrong-verifier" : verifier } });
+				expect(response.statusCode).toBe(400);
+				expect(response.body).not.toContain("access_token");
+			}
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("does not issue claims for an email different from the current grant", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		try {
+			const verifier = "sandbox-claims-" + randomUUID();
+			const interaction = await beginInteraction(f, verifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const done = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+			expect(done.statusCode).toBe(303);
+			let reads = 0;
+			f.lookup.mockImplementation(async sub => {
+				const subject = await f.subjects.findByOidcSubject(sub);
+				reads++;
+				return reads === 2 && subject ? { ...subject, email: "other@example.com" } : subject;
+			});
+			const response = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: verifier } });
+			expect(response.statusCode).toBe(400);
+			expect(response.body).not.toContain("access_token");
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("does not change another client's email authorization when the sandbox lease is absent", async () => {
+		vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", "");
+		vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", "");
+		setFlag(true);
+		const f = await emailFixture();
+		try {
+			const verifier = "unrelated-lease-" + randomUUID();
+			const interaction = await beginInteraction(f, verifier);
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const done = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+			expect(done.statusCode).toBe(303);
+			const token = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: verifier } });
+			expect(token.statusCode).toBe(200);
+		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("excludes the sandbox from the alternate provider, including persisted dynamic clients", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		const adapter = new RedisOIDCProviderAdapter();
+		try {
+			await adapter.upsert(`Client:${SANDBOX_CLIENT_ID}`, {
+				client_id: SANDBOX_CLIENT_ID, client_secret: CLIENT_SECRET,
+				redirect_uris: [REDIRECT], response_types: ["code"], grant_types: ["authorization_code"]
+			}, 60);
+			const provider = await f.oidc.configureProvider();
+			expect(await provider.Client.find(SANDBOX_CLIENT_ID)).toBeUndefined();
+		} finally {
+			await adapter.destroy(`Client:${SANDBOX_CLIENT_ID}`);
+			f.lookup.mockRestore();
+			await f.app.close();
+		}
+	});
+
+	it("rejects the sandbox on direct client-authenticated email APIs", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		const api = Fastify();
+		api.get("/authority", async request => authorizeH1Client(request, f.h1));
+		try {
+			const now = Date.now();
+			lease(f, now - 1000, now + 30000);
+			expect((await api.inject({ method: "GET", url: "/authority", headers: f.basic })).statusCode).toBe(401);
+		} finally { await api.close(); f.lookup.mockRestore(); await f.app.close(); }
 	});
 });
 
