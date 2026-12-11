@@ -35,6 +35,7 @@ the sandbox is active.
 
 The sandbox uses the interactive email flow only. Direct client-authenticated
 email/registration APIs and the alternate provider are unavailable to this client.
+Sandbox access tokens are accepted only by UserInfo; other bearer APIs reject them.
 No other client is subject to the lease.
 
 ## Historical provisioning plan (not the B4A activation procedure)

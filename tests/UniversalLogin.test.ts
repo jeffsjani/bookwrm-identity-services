@@ -35,6 +35,8 @@ import { getRedisClient, oidcRedisKey } from "../src/oidc/infrastructure/RedisIn
 import * as redisInfrastructure from "../src/oidc/infrastructure/RedisInfrastructure.js";
 import { OIDCRateLimiter } from "../src/oidc/infrastructure/OIDCRateLimiter.js";
 import { RedisOIDCProviderAdapter } from "../src/oidc/infrastructure/RedisOIDCProviderAdapter.js";
+import { RedisOIDCStore } from "../src/oidc/infrastructure/RedisOIDCStore.js";
+import { registerHapiFaceEnrollmentRoutes } from "../src/routes/hapiFaceEnrollment.js";
 import { ensureOidcTestEnvironment, pkceChallengeFromVerifier } from "./oidcTestHarness.js";
 import { diagnosticCorrelationId } from "../src/oidc/UniversalLoginDiagnostics.js";
 import { InMemoryIdentitySubjectRepository } from "../src/identity/InMemoryIdentitySubjectRepository.js";
@@ -1588,6 +1590,40 @@ describe("sandbox lease", () => {
 			f.lookup.mockRestore();
 			await f.app.close();
 		}
+	});
+
+	it("rejects an issued sandbox access token on Face bearer APIs during and after the lease", async () => {
+		setFlag(true);
+		const f = await emailFixture({ clientId: SANDBOX_CLIENT_ID });
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		lease(f, now - 1000, now + 30000);
+		const repository = { reserve: vi.fn(), bind: vi.fn(), acceptConsent: vi.fn(), capabilityStatus: vi.fn(),
+			status: vi.fn(), fail: vi.fn(), webhook: vi.fn(), callback: vi.fn() };
+		const createSession = vi.fn();
+		const face = Fastify();
+		await registerHapiFaceEnrollmentRoutes(face, new HapiFaceEnrollmentService(repository, createSession), new RedisOIDCStore());
+		try {
+			const verifier = "sandbox-face-" + randomUUID();
+			const interaction = await beginInteraction(f, verifier, { client_id: SANDBOX_CLIENT_ID });
+			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+			const done = await submitCode(f, interaction, f.delivery.messages.at(-1)!.code);
+			const token = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+				payload: { grant_type: "authorization_code", code: new URL(done.headers.location as string).searchParams.get("code")!,
+					redirect_uri: REDIRECT, code_verifier: verifier } });
+			expect(token.statusCode, token.body).toBe(200);
+			const headers = { authorization: `Bearer ${token.json().access_token}` };
+			for (const expired of [false, true]) {
+				if (expired) now += 30000;
+				expect((await face.inject({ method: "GET", url: "/v1/authenticators/privateid/status", headers })).statusCode).toBe(401);
+				expect((await face.inject({ method: "POST", url: "/v1/authenticators/privateid/consent", headers,
+					payload: { accepted: true, consentVersion: "FACE_AUTH_V1", purpose: "FACE_AUTHENTICATION" } })).statusCode).toBe(401);
+				expect((await face.inject({ method: "POST", url: "/v1/authenticators/privateid/enroll", headers, payload: {} })).statusCode).toBe(401);
+				expect((await face.inject({ method: "GET", url: `/v1/authenticators/privateid/enroll/${randomUUID()}/status`, headers })).statusCode).toBe(401);
+			}
+			for (const method of Object.values(repository)) expect(method).not.toHaveBeenCalled();
+			expect(createSession).not.toHaveBeenCalled();
+		} finally { await face.close(); f.lookup.mockRestore(); await f.app.close(); }
 	});
 
 	it("rejects the sandbox on direct client-authenticated email APIs", async () => {
