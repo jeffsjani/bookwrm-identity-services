@@ -116,7 +116,7 @@ HAPI sends its normal OTP to the fixed, configured `jeffjani@gmail.com` address 
 
 ## OIDC claims
 
-Only `eliteplus-sso-sandbox`, with the feature enabled and the `email` scope requested, may receive:
+Only `eliteplus-sso-sandbox`, with the feature enabled and the `email` scope requested, receives the verified alternate email in the standard OIDC claims. Base44 must consume standard `email` and `email_verified`; it must not rely on custom claims. HAPI may include the following additive diagnostics:
 
 ```json
 {
@@ -125,7 +125,7 @@ Only `eliteplus-sso-sandbox`, with the feature enabled and the `email` scope req
 }
 ```
 
-These are additive custom claims in both the ID Token and UserInfo. The standard `email` remains the canonical HAPI primary email, and `sub` remains the immutable HAPI OIDC subject. Every other client retains its existing claims. UserInfo resolves the alias live, so a revocation removes it from subsequent responses.
+The ID Token and UserInfo both use the same client-aware resolver. For the authorized sandbox client, standard `email` is `jeffjani@gmail.com` and `email_verified` is `true` only while the account binding and H2 mailbox evidence remain active and matched. The canonical HAPI registry email is never changed; `sub` remains the immutable HAPI OIDC subject. Every other client retains its existing primary-email claims. UserInfo resolves the alias live, so revocation removes it from subsequent responses.
 
 ## Runtime activation prerequisites
 

@@ -121,6 +121,7 @@ function diagnosticEvents(logs: string[]): Array<Record<string, unknown>> {
 }
 
 async function emailFixture(options: { emailInteractive?: boolean; clientId?: string; redirectUri?: string; console?: boolean; knownEmail?: string;
+	oidcSubject?: string;
 	interactionStore?: AuthorizationInteractionStore; passkeyCredentials?: PostgresPasskeyCredentialRepository;
 	sessionService?: HapiSessionService;
 	ownershipPilot?: "allowed-subject" | "other-subject" } = {}) {
@@ -155,7 +156,7 @@ async function emailFixture(options: { emailInteractive?: boolean; clientId?: st
 	// The canonical HAPI_EMAIL subject that already exists (H3). H4/H6 must resolve it and never create one.
 	const subjects = new InMemoryIdentitySubjectRepository();
 	const subjectRegistry = new IdentityRegistry(subjects);
-	const subject = await subjects.create({ id: randomUUID(), oidcSubject: randomUUID(), applicationId,
+	const subject = await subjects.create({ id: randomUUID(), oidcSubject: options.oidcSubject ?? randomUUID(), applicationId,
 		primaryProvider: "HAPI_EMAIL", primaryProviderSubject: knownEmail, email: knownEmail,
 		emailVerified: true, status: "ACTIVE" });
 	const results = new Map<string, EmailPrincipal & { context: string }>();
@@ -884,11 +885,14 @@ describe("H6 Universal Login", () => {
 
 	it("adds a revocable email alias only to both OIDC surfaces for the sandbox client", async () => {
 		setFlag(true);
+		const primaryEmail = "jeff@hapiinc.com";
+		const stableSubject = randomUUID();
+		const clientSubjects: string[] = [];
 		for (const clientId of [SANDBOX_CLIENT_ID, CLIENT_ID]) {
 			const redirectUri = `https://rp.example/${clientId}/callback`;
 			const sessionService = new HapiSessionService(new InMemoryHapiSessionRepository());
-			const f = await emailFixture({ clientId, redirectUri, sessionService });
-			let aliasActive = true;
+			const f = await emailFixture({ clientId, redirectUri, sessionService, knownEmail: primaryEmail, oidcSubject: stableSubject });
+			let aliasState: "ACTIVE" | "MISSING" | "INVALID" = "ACTIVE";
 			let resolverCalls = 0;
 			try {
 				vi.stubEnv("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", "true");
@@ -898,20 +902,22 @@ describe("H6 Universal Login", () => {
 					vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", new Date(leaseStart).toISOString());
 					vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", new Date(leaseEnd).toISOString());
 					vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
-						applicationId: f.applicationId, tenantId: f.tenantId, emails: [KNOWN_EMAIL], enabled: true
+						applicationId: f.applicationId, tenantId: f.tenantId, emails: [primaryEmail], enabled: true
 					}]));
 				}
 				configuration.reload();
 				f.oidc.configureSandboxVerifiedEmailAliasResolver(async oidcSubject => {
 					resolverCalls += 1;
-					return aliasActive && oidcSubject === f.subject.oidcSubject
-						? { email: "jeffjani@gmail.com", emailVerified: true } : undefined;
+					if (oidcSubject !== f.subject.oidcSubject || aliasState === "MISSING") return undefined;
+					return aliasState === "ACTIVE"
+						? { email: "jeffjani@gmail.com", emailVerified: true }
+						: { email: "unverified-alias@example.com", emailVerified: false };
 				});
 
 				const verifier = `sandbox-alias-${clientId}-${randomUUID()}`;
 				const overrides = { client_id: clientId, redirect_uri: redirectUri };
 				const interaction = await beginInteraction(f, verifier, overrides);
-				expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+				expect((await startEmail(f, interaction, primaryEmail)).statusCode).toBe(303);
 				const completed = await submitCode(f, interaction, f.delivery.messages[0].code);
 				expect(completed.statusCode).toBe(303);
 				const sessionCookies = setCookies(completed);
@@ -927,19 +933,48 @@ describe("H6 Universal Login", () => {
 						redirect_uri: redirectUri, code_verifier: verifier } });
 				expect(token.statusCode, token.body).toBe(200);
 				const idTokenClaims = decodeJwt(token.json().id_token);
-				expect(idTokenClaims).toMatchObject({ sub: f.subject.oidcSubject, email: KNOWN_EMAIL, email_verified: true });
+				expect(f.subject.email).toBe(primaryEmail);
+				expect(f.subject.primaryProviderSubject).toBe(primaryEmail);
 				const userinfo = await f.app.inject({ method: "GET", url: "/userinfo",
 					headers: { authorization: `Bearer ${token.json().access_token}` } });
 				expect(userinfo.statusCode, userinfo.body).toBe(200);
-				expect(userinfo.json()).toMatchObject({ sub: f.subject.oidcSubject, email: KNOWN_EMAIL, email_verified: true });
+				expect(idTokenClaims.sub).toBe(f.subject.oidcSubject);
+				expect(userinfo.json().sub).toBe(idTokenClaims.sub);
+				clientSubjects.push(String(idTokenClaims.sub));
 				if (clientId === SANDBOX_CLIENT_ID) {
-					expect(idTokenClaims).toMatchObject({ email_alias: "jeffjani@gmail.com", email_alias_verified: true });
-					expect(userinfo.json()).toMatchObject({ email_alias: "jeffjani@gmail.com", email_alias_verified: true });
-					aliasActive = false;
+					expect(idTokenClaims).toMatchObject({ email: "jeffjani@gmail.com", email_verified: true,
+						email_alias: "jeffjani@gmail.com", email_alias_verified: true });
+					expect(userinfo.json()).toMatchObject({ email: "jeffjani@gmail.com", email_verified: true,
+						email_alias: "jeffjani@gmail.com", email_alias_verified: true });
+					aliasState = "MISSING";
 					const afterRevocation = await f.app.inject({ method: "GET", url: "/userinfo",
 						headers: { authorization: `Bearer ${token.json().access_token}` } });
 					expect(afterRevocation.json()).not.toHaveProperty("email_alias");
+					expect(afterRevocation.json()).toMatchObject({ email: primaryEmail, email_verified: true, sub: idTokenClaims.sub });
+					aliasState = "INVALID";
+					const invalidAlias = await f.app.inject({ method: "GET", url: "/userinfo",
+						headers: { authorization: `Bearer ${token.json().access_token}` } });
+					expect(invalidAlias.json()).not.toHaveProperty("email_alias");
+					expect(invalidAlias.json()).toMatchObject({ email: primaryEmail, email_verified: true, sub: idTokenClaims.sub });
+
+					const fallbackVerifier = `sandbox-alias-fallback-${randomUUID()}`;
+					const fallbackInteraction = await beginInteraction(f, fallbackVerifier, overrides);
+					expect((await startEmail(f, fallbackInteraction, primaryEmail)).statusCode).toBe(303);
+					const fallbackComplete = await submitCode(f, fallbackInteraction, f.delivery.messages.at(-1)!.code);
+					const fallbackCallback = new URL(fallbackComplete.headers.location as string);
+					const fallbackToken = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+						payload: { grant_type: "authorization_code", code: fallbackCallback.searchParams.get("code")!,
+							redirect_uri: redirectUri, code_verifier: fallbackVerifier } });
+					expect(fallbackToken.statusCode, fallbackToken.body).toBe(200);
+					const fallbackIdTokenClaims = decodeJwt(fallbackToken.json().id_token);
+					expect(fallbackIdTokenClaims).toMatchObject({ email: primaryEmail, email_verified: true, sub: stableSubject });
+					const fallbackUserInfo = await f.app.inject({ method: "GET", url: "/userinfo",
+						headers: { authorization: `Bearer ${fallbackToken.json().access_token}` } });
+					expect(fallbackUserInfo.json()).toMatchObject({ email: primaryEmail, email_verified: true, sub: stableSubject });
+					expect(fallbackUserInfo.json()).not.toHaveProperty("email_alias");
 				} else {
+					expect(idTokenClaims).toMatchObject({ email: primaryEmail, email_verified: true });
+					expect(userinfo.json()).toMatchObject({ email: primaryEmail, email_verified: true });
 					expect(idTokenClaims).not.toHaveProperty("email_alias");
 					expect(userinfo.json()).not.toHaveProperty("email_alias");
 					expect(resolverCalls).toBe(0);
@@ -951,6 +986,7 @@ describe("H6 Universal Login", () => {
 				configuration.reload();
 			}
 		}
+		expect(clientSubjects).toEqual([stableSubject, stableSubject]);
 	});
 
 	it.each(["allowed-subject", "other-subject"] as const)(

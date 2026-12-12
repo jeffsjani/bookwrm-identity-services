@@ -140,6 +140,8 @@ describe("B4B sandbox verified-email routes", () => {
 		const path = "/account/sandbox-verified-email";
 		const missingConsent = await app.inject({ method: "POST", url: `${path}/proof-challenges`, headers: authorizedHeaders, payload: {} });
 		expect(missingConsent.statusCode).toBe(400);
+		const beforeProof = await app.inject({ method: "POST", url: `${path}/email`, headers: authorizedHeaders, payload: {} });
+		expect(beforeProof.statusCode).toBe(403);
 
 		const challengeResponse = await app.inject({ method: "POST", url: `${path}/proof-challenges`,
 			headers: { cookie: `${authorizedHeaders.cookie}; __Host-hapi_csrf=csrf-token` }, payload: { consent: true } });
@@ -155,6 +157,8 @@ describe("B4B sandbox verified-email routes", () => {
 			payload: proof });
 		expect(completed.statusCode).toBe(200);
 		expect(completed.json()).toEqual({ bound: true });
+		expect(await service.resolveAlias({ identitySubjectId: subject.id, tenantId, applicationId,
+			clientId: SANDBOX_EMAIL_ALIAS_CLIENT_ID })).toBeUndefined();
 
 		const emailStart = await app.inject({ method: "POST", url: `${path}/email`, headers: authorizedHeaders, payload: {} });
 		expect(emailStart.statusCode).toBe(200);

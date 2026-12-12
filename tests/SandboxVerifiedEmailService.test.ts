@@ -55,6 +55,15 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 		const service = new SandboxVerifiedEmailService(repository, config, () => now);
 		const challenge = await service.startProofChallenge({ ...context, hapiSubject, consent: true });
 		const signed = proof(challenge, Math.floor(now / 1000));
+		for (const wrongContext of [
+			{ ...context, identitySubjectId: "another-member" },
+			{ ...context, applicationId: "another-application" },
+			{ ...context, clientId: "another-client" }
+		]) {
+			await expect(service.completeProofChallenge(signed.claims, signed.signature, wrongContext))
+				.rejects.toMatchObject({ code: "INVALID_PROOF" });
+			expect((await repository.findChallenge(challenge.challenge_id))?.status).toBe("PENDING");
+		}
 
 		const binding = await service.completeProofChallenge(signed.claims, signed.signature, context);
 		expect(binding).toMatchObject({

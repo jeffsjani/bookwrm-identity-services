@@ -750,7 +750,9 @@ export class OIDCService {
 									const currentClaims = await this.resolveClaimsForClient(tokenRecord.sub,
 										tokenRecord.clientId, tokenRecord.scope);
 								try {
-										await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, currentClaims);
+									await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, {
+										email: currentClaims.primaryEmail, emailVerified: currentClaims.primaryEmailVerified
+									});
 										requireSandboxLeaseBinding(clientId, tokenRecord.sandboxLease);
 								} catch (err) {
 										if (!(err instanceof VerificationError)) throw err;
@@ -1087,7 +1089,9 @@ export class OIDCService {
 							exp: now + 300
 						});
 
-							await this.requireSandboxSubject(clientId, codeRecord.userSub, codeRecord.authenticationMethod, currentClaims);
+							await this.requireSandboxSubject(clientId, codeRecord.userSub, codeRecord.authenticationMethod, {
+								email: currentClaims.primaryEmail, emailVerified: currentClaims.primaryEmailVerified
+							});
 							requireSandboxLeaseBinding(clientId, codeRecord.sandboxLease);
 							reply.code(200);
 							this.metrics.tokensIssued += 1;
@@ -2707,14 +2711,23 @@ export class OIDCService {
 			name?: string;
 			emailAlias?: string;
 			emailAliasVerified?: boolean;
+			primaryEmail?: string;
+			primaryEmailVerified?: boolean;
 		}> {
 			const canonical = await this.resolveCurrentClaims(oidcSubject);
+			const claims = { ...canonical, primaryEmail: canonical.email, primaryEmailVerified: canonical.emailVerified };
 			if (clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID || !scope.split(/\s+/).includes("email") ||
 				!featureFlags.isSandboxVerifiedEmailAliasEnabled() ||
-				!this.sandboxEmailAliasResolver) return canonical;
+				!this.sandboxEmailAliasResolver) return claims;
 			const alias = await this.sandboxEmailAliasResolver(oidcSubject, clientId);
-			if (!alias?.emailVerified) return canonical;
-			return { ...canonical, emailAlias: alias.email, emailAliasVerified: true };
+			if (!alias?.emailVerified || typeof alias.email !== "string" || alias.email.trim().length === 0) return claims;
+			return {
+				...claims,
+				email: alias.email,
+				emailVerified: true,
+				emailAlias: alias.email,
+				emailAliasVerified: true
+			};
 		}
 
 		// Release Patch 6.2: read-only diagnostics snapshot for /diagnostics/claims -- reuses resolveCurrentClaims
