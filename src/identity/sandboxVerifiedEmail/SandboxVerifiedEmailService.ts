@@ -32,6 +32,7 @@ export type SandboxProofChallenge = {
 export type SandboxAliasBinding = {
 	id: string;
 	identitySubjectId: string;
+	hapiSubject: string;
 	tenantId: string;
 	applicationId: string;
 	clientId: string;
@@ -169,7 +170,8 @@ export class SandboxVerifiedEmailService {
 			throw new SandboxVerifiedEmailError("INVALID_PROOF");
 		}
 		const binding: SandboxAliasBinding = {
-			id: randomUUID(), identitySubjectId: challenge.identitySubjectId, tenantId: challenge.tenantId,
+			id: randomUUID(), identitySubjectId: challenge.identitySubjectId, hapiSubject: challenge.hapiSubject,
+			tenantId: challenge.tenantId,
 			applicationId: challenge.applicationId, clientId: challenge.clientId,
 			base44AccountId: challenge.base44AccountId, base44Email: challenge.email,
 			consentedAt: challenge.createdAt, status: "ACTIVE", updatedAt: now
@@ -228,6 +230,7 @@ export class InMemorySandboxVerifiedEmailRepository implements SandboxVerifiedEm
 		const challenge = this.challenges.get(id);
 		if (!challenge || challenge.status !== "PENDING" || challenge.expiresAt <= now ||
 			challenge.identitySubjectId !== binding.identitySubjectId || challenge.tenantId !== binding.tenantId ||
+			challenge.hapiSubject !== binding.hapiSubject ||
 			challenge.applicationId !== binding.applicationId || challenge.clientId !== binding.clientId ||
 			challenge.base44AccountId !== binding.base44AccountId || challenge.email !== binding.base44Email) return undefined;
 		if ([...this.bindings.values()].some(existing => existing.status === "ACTIVE" &&
@@ -251,7 +254,7 @@ export class InMemorySandboxVerifiedEmailRepository implements SandboxVerifiedEm
 	async resolveAliasForOidcSubject(oidcSubject: string, clientId: string, base44AccountId: string,
 		expectedEmail: string): Promise<{ email: string; emailVerified: true } | undefined> {
 		const binding = [...this.bindings.values()].find(item => item.status === "ACTIVE" &&
-			item.identitySubjectId === oidcSubject && item.clientId === clientId &&
+			item.hapiSubject === oidcSubject && item.clientId === clientId &&
 			item.base44AccountId === base44AccountId && item.base44Email === expectedEmail &&
 			item.aliasEmail === expectedEmail && item.aliasVerifiedAt);
 		return binding?.aliasEmail ? { email: binding.aliasEmail, emailVerified: true } : undefined;

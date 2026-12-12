@@ -20,6 +20,7 @@ CREATE INDEX IF NOT EXISTS b4b_sandbox_proof_challenge_expiry_idx
 CREATE TABLE IF NOT EXISTS b4b_sandbox_verified_email_bindings (
 	id UUID PRIMARY KEY,
 	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
+	hapi_subject UUID NOT NULL,
 	tenant_id UUID NOT NULL REFERENCES tenants(id),
 	application_id UUID NOT NULL REFERENCES applications(id),
 	client_id TEXT NOT NULL,

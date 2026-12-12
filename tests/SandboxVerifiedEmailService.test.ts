@@ -62,6 +62,7 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 			tenantId: context.tenantId,
 			applicationId: context.applicationId,
 			clientId: context.clientId,
+			hapiSubject,
 			base44AccountId: config.expectedBase44AccountId,
 			base44Email: config.expectedEmail,
 			status: "ACTIVE"

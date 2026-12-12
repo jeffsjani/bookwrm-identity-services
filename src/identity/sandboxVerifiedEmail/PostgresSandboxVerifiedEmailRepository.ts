@@ -11,6 +11,7 @@ import type {
 type BindingRow = {
 	id: string;
 	identity_subject_id: string;
+	hapi_subject: string;
 	tenant_id: string;
 	application_id: string;
 	client_id: string;
@@ -43,6 +44,7 @@ type ChallengeRow = {
 const bindingFromRow = (row: BindingRow): SandboxAliasBinding => ({
 	id: row.id,
 	identitySubjectId: row.identity_subject_id,
+	hapiSubject: row.hapi_subject,
 	tenantId: row.tenant_id,
 	applicationId: row.application_id,
 	clientId: row.client_id,
@@ -111,11 +113,11 @@ export class PostgresSandboxVerifiedEmailRepository implements SandboxVerifiedEm
 			}
 			await client.query("UPDATE b4b_sandbox_proof_challenges SET status='CONSUMED' WHERE id=$1", [id]);
 			const inserted = await client.query<BindingRow>(`INSERT INTO b4b_sandbox_verified_email_bindings
-				(id,identity_subject_id,tenant_id,application_id,client_id,base44_account_id,base44_email,
+				(id,identity_subject_id,hapi_subject,tenant_id,application_id,client_id,base44_account_id,base44_email,
 				 consented_at,status,updated_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'ACTIVE',$9) RETURNING *`, [
-				binding.id, binding.identitySubjectId, binding.tenantId, binding.applicationId, binding.clientId,
-				binding.base44AccountId, binding.base44Email, new Date(binding.consentedAt), new Date(now)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'ACTIVE',$10) RETURNING *`, [
+				binding.id, binding.identitySubjectId, binding.hapiSubject, binding.tenantId, binding.applicationId,
+				binding.clientId, binding.base44AccountId, binding.base44Email, new Date(binding.consentedAt), new Date(now)
 			]);
 			await this.audit(client, inserted.rows[0], "ACCOUNT_BOUND", now);
 			await client.query("COMMIT");
@@ -143,7 +145,8 @@ export class PostgresSandboxVerifiedEmailRepository implements SandboxVerifiedEm
 			JOIN oidc_clients c ON c.client_id=b.client_id AND c.application_id=b.application_id AND c.status='active'
 			JOIN applications a ON a.id=b.application_id AND a.tenant_id=b.tenant_id AND a.status='active'
 			JOIN tenants t ON t.id=b.tenant_id AND t.status='active'
-			WHERE s.oidc_subject=$1 AND b.client_id=$2 AND b.base44_account_id=$3 AND b.base44_email=$4 AND
+			WHERE s.oidc_subject=$1 AND s.status='ACTIVE' AND b.hapi_subject=$1 AND b.client_id=$2 AND
+				b.base44_account_id=$3 AND b.base44_email=$4 AND
 				b.alias_email=$4 AND b.status='ACTIVE' AND b.alias_verified_at IS NOT NULL`,
 		[oidcSubject, clientId, base44AccountId, expectedEmail]);
 		const email = result.rows[0]?.alias_email;
