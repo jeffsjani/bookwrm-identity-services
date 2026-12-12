@@ -15,7 +15,7 @@ Content-Type: application/json
 {"consent":true}
 ```
 
-The request requires a recent HAPI email-authenticated session for `eliteplus-sso-sandbox`; HAPI resolves its tenant and application from the active H1 client registration. The HAPI subject, tenant, application, client, expected Base44 user ID/email, nonce, key ID, and challenge expiry are stored server-side. The response has this shape:
+The request requires a recent HAPI email-authenticated session for `eliteplus-sso-sandbox`; HAPI resolves its tenant and application from the active H1 client registration. The HAPI subject, HAPI session UUID, tenant, application, client, expected Base44 user ID/email, nonce, key ID, and challenge expiry are stored server-side. The session UUID is never accepted from browser input or sent to Base44. The response has this shape:
 
 ```json
 {
@@ -41,7 +41,17 @@ The challenge expires after five minutes. Base44 must obtain `base44_account_id`
 
 Base44 creates integer Unix-second values `iat` and `exp` when it signs. `exp` must be later than `iat`, no more than 120 seconds after `iat`, and no later than `challenge_expires_at`. HAPI accepts at most 30 seconds of clock skew, requires an unexpired proof and challenge, and consumes each challenge once.
 
-The JSON body posted by the authenticated HAPI browser to:
+HAPI opens the Base44 route as a popup with `challenge=<base64url(UTF-8(JSON challenge response))>` in the query string. After its consent and server-side account check, Base44 returns the proof to the opener with this exact message shape and target origin:
+
+```js
+window.opener.postMessage({
+  type: "HAPI_B4B_VERIFIED_EMAIL_PROOF",
+  claims: signedClaims,
+  signature: lowercaseHexHmac
+}, HAPI_B4B_ALLOWED_ORIGIN);
+```
+
+HAPI accepts the message only when `event.origin` exactly equals the configured Base44 origin and `event.source` is the popup window HAPI opened. The HAPI browser then posts the received proof body to:
 
 ```http
 POST /account/sandbox-verified-email/proof
@@ -110,7 +120,7 @@ Content-Type: application/json
 {}
 ```
 
-HAPI sends its normal OTP to the fixed, configured `jeffjani@gmail.com` address using the isolated `SANDBOX_ALIAS` H2 purpose. The response is `{ "challengeId": "<UUID>", "expiresIn": 600, "resendAfter": 60 }`. Submit the received code to `POST /account/sandbox-verified-email/email/verify` with `{"challengeId":"<UUID>","code":"<OTP>"}`. HAPI consumes the `SANDBOX_ALIAS` evidence once and stores its verification ID with the alias; `EMAIL_CHANGE` evidence is not accepted. The HAPI primary email is never changed.
+HAPI sends its normal OTP to the fixed, configured `jeffjani@gmail.com` address using the isolated `SANDBOX_ALIAS` H2 purpose. HAPI binds the pending challenge to the same server-side HAPI subject, application, client, and session UUID that completed the ownership proof. The response is `{ "challengeId": "<UUID>", "expiresIn": 600, "resendAfter": 60 }`. Submit the received code to `POST /account/sandbox-verified-email/email/verify` with `{"challengeId":"<UUID>","code":"<OTP>"}` using the same HAPI session and CSRF cookie. HAPI consumes the `SANDBOX_ALIAS` evidence once and stores its verification ID with the alias; a different session, replayed code, or `EMAIL_CHANGE` evidence is rejected. The HAPI primary email is never changed.
 
 `POST /account/sandbox-verified-email/revoke` with the same HAPI session and CSRF cookie (or header) revokes the sandbox binding and clears the alias. OIDC claim resolution checks the active binding on every issuance and UserInfo request. When the B4B flag is on, a recent HAPI email login for this exact client establishes the required session and CSRF cookies even if general persistent sessions remain off; other clients are unchanged.
 
@@ -129,4 +139,10 @@ The ID Token and UserInfo both use the same client-aware resolver. For the autho
 
 ## Runtime activation prerequisites
 
-The flag is `HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED=true` and defaults to off. Enabling it requires HAPI email authentication/H2, the existing sandbox lease and H1 registration, an active HAPI mailbox delivery provider, the fresh B4B key ID and secret, `HAPI_B4B_BASE44_ISSUER`, `HAPI_B4B_BASE44_USER_ID`, and `HAPI_B4B_BASE44_EMAIL`. The existing production H2 pilot allowlist must also permit the exact sandbox application and `jeffjani@gmail.com`. None of these runtime settings are set by this implementation.
+The HAPI browser entry is `https://id.hapiinc.com/account/sandbox-verified-email`. The user first signs into HAPI through the normal `eliteplus-sso-sandbox` OIDC login using `jeff@hapiinc.com`; while the B4B flag is enabled, that exact-client callback establishes the first-party HAPI session and CSRF cookies without enabling global persistent sessions. The user then opens the HAPI entry from the authenticated Base44 app in the same browser. Because the Base44 app is not published, the HAPI repository cannot add or verify that Base44 navigation link; Base44 must expose a “Connect HAPI ID verified email” link to this exact HAPI URL.
+
+The HAPI page asks for explicit owner consent, obtains the challenge with a same-origin request, and opens `${HAPI_B4B_BASE44_ORIGIN}/sandbox-verified-email?challenge=<base64url-JSON>`. The Base44 popup must authenticate its own server-derived account as `jeffjani@gmail.com`, obtain consent, and return only through the opener. HAPI accepts `postMessage` only from that exact Base44 origin and the exact popup window. The message is `{ "type": "HAPI_B4B_VERIFIED_EMAIL_PROOF", "claims": <signed claims>, "signature": <lowercase hex HMAC> }`; Base44 must call `window.opener.postMessage(message, HAPI_B4B_ALLOWED_ORIGIN)` and the Base44 popup response must preserve opener access with a compatible Cross-Origin-Opener-Policy (`same-origin-allow-popups` or no restrictive COOP). HAPI then posts the received proof to its authenticated `/proof` API, guides the user through `/email` and `/email/verify` in the same session, and exposes revocation from the same page. A new Base44 authorization/token flow is required after completion for a new ID Token; UserInfo resolves the alias live.
+
+The flag is `HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED` and defaults to off. Enabling it requires HAPI email authentication/H2, the existing sandbox lease and H1 registration, an active HAPI mailbox delivery provider, the fresh B4B key ID and secret, `HAPI_B4B_BASE44_ISSUER`, `HAPI_B4B_BASE44_USER_ID`, `HAPI_B4B_BASE44_EMAIL`, and the HTTPS origin-only `HAPI_B4B_BASE44_ORIGIN`. The existing production H2 pilot allowlist must also permit the exact sandbox application and `jeffjani@gmail.com`. None of these runtime settings are set by this implementation.
+
+Base44's expected names map as follows: `HAPI_B4B_HMAC_KEY` ↔ HAPI `HAPI_B4B_SANDBOX_PROOF_SECRET` (same raw 32-byte key encoded as canonical unpadded base64url); `HAPI_B4B_KID` ↔ HAPI `HAPI_B4B_SANDBOX_PROOF_KEY_ID`; `HAPI_B4B_ISSUER` ↔ HAPI `HAPI_B4B_BASE44_ISSUER`; and Base44 `HAPI_B4B_ALLOWED_ORIGIN` must equal the HAPI browser origin (`https://id.hapiinc.com` in production). HAPI `HAPI_B4B_BASE44_ORIGIN` is a separate non-secret Base44 application origin used to open the consent route and validate `event.origin`. Proof audience is the fixed `urn:hapi:identity:verified-email-alias:eliteplus-sso-sandbox`. HAPI uses the Base44 configured issuer as exact `iss`; signatures are lowercase hex HMAC-SHA256 over the canonical UTF-8 field sequence above.

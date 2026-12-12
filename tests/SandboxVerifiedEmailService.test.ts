@@ -27,6 +27,7 @@ const context = {
 	clientId: SANDBOX_EMAIL_ALIAS_CLIENT_ID
 };
 const hapiSubject = "hapi-oidc-subject-stable";
+const hapiSessionId = randomUUID();
 
 function proof(challenge: SandboxProofChallengeResponse, issuedAt: number): { claims: SandboxProofClaims; signature: string } {
 	const claims: SandboxProofClaims = {
@@ -53,19 +54,21 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 		let now = 2_000_000_000_000;
 		const repository = new InMemorySandboxVerifiedEmailRepository();
 		const service = new SandboxVerifiedEmailService(repository, config, () => now);
-		const challenge = await service.startProofChallenge({ ...context, hapiSubject, consent: true });
+		const challenge = await service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, consent: true });
 		const signed = proof(challenge, Math.floor(now / 1000));
 		for (const wrongContext of [
-			{ ...context, identitySubjectId: "another-member" },
-			{ ...context, applicationId: "another-application" },
-			{ ...context, clientId: "another-client" }
+			{ ...context, sessionId: randomUUID() },
+			{ ...context, identitySubjectId: "another-member", sessionId: hapiSessionId },
+			{ ...context, applicationId: "another-application", sessionId: hapiSessionId },
+			{ ...context, clientId: "another-client", sessionId: hapiSessionId }
 		]) {
 			await expect(service.completeProofChallenge(signed.claims, signed.signature, wrongContext))
 				.rejects.toMatchObject({ code: "INVALID_PROOF" });
 			expect((await repository.findChallenge(challenge.challenge_id))?.status).toBe("PENDING");
 		}
 
-		const binding = await service.completeProofChallenge(signed.claims, signed.signature, context);
+		const binding = await service.completeProofChallenge(signed.claims, signed.signature,
+			{ ...context, sessionId: hapiSessionId });
 		expect(binding).toMatchObject({
 			identitySubjectId: context.identitySubjectId,
 			tenantId: context.tenantId,
@@ -76,7 +79,8 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 			base44Email: config.expectedEmail,
 			status: "ACTIVE"
 		});
-		await expect(service.completeProofChallenge(signed.claims, signed.signature, context))
+		await expect(service.completeProofChallenge(signed.claims, signed.signature,
+			{ ...context, sessionId: hapiSessionId }))
 			.rejects.toBeInstanceOf(SandboxVerifiedEmailError);
 		expect(repository.audit.map(event => event.type)).toEqual(["ACCOUNT_BOUND"]);
 	});
@@ -84,14 +88,15 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 	it("rejects consent omission, other clients, and signed context substitution", async () => {
 		const repository = new InMemorySandboxVerifiedEmailRepository();
 		const service = new SandboxVerifiedEmailService(repository, config, () => 2_000_000_000_000);
-		await expect(service.startProofChallenge({ ...context, hapiSubject, consent: false }))
+		await expect(service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, consent: false }))
 			.rejects.toMatchObject({ code: "CONSENT_REQUIRED" });
-		await expect(service.startProofChallenge({ ...context, hapiSubject, clientId: "another-client", consent: true }))
+		await expect(service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, clientId: "another-client", consent: true }))
 			.rejects.toMatchObject({ code: "INVALID_PROOF" });
 
-		const challenge = await service.startProofChallenge({ ...context, hapiSubject, consent: true });
+		const challenge = await service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, consent: true });
 		const signed = proof(challenge, Math.floor(2_000_000_000_000 / 1000));
-		await expect(service.completeProofChallenge({ ...signed.claims, hapi_subject: "browser-substituted" }, signed.signature, context))
+		await expect(service.completeProofChallenge({ ...signed.claims, hapi_subject: "browser-substituted" }, signed.signature,
+			{ ...context, sessionId: hapiSessionId }))
 			.rejects.toMatchObject({ code: "INVALID_PROOF" });
 	});
 
@@ -99,17 +104,22 @@ describe("B4B sandbox verified-email proof lifecycle", () => {
 		let now = 2_000_000_000_000;
 		const repository = new InMemorySandboxVerifiedEmailRepository();
 		const service = new SandboxVerifiedEmailService(repository, config, () => now);
-		const challenge = await service.startProofChallenge({ ...context, hapiSubject, consent: true });
+		const challenge = await service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, consent: true });
 		const signed = proof(challenge, Math.floor(now / 1000));
 		now = challenge.challenge_expires_at * 1000 + 1;
-		await expect(service.completeProofChallenge(signed.claims, signed.signature, context))
+		await expect(service.completeProofChallenge(signed.claims, signed.signature,
+			{ ...context, sessionId: hapiSessionId }))
 			.rejects.toMatchObject({ code: "CHALLENGE_EXPIRED" });
 
 		now = 2_000_000_000_000;
-		const freshChallenge = await service.startProofChallenge({ ...context, hapiSubject, consent: true });
+		const freshChallenge = await service.startProofChallenge({ ...context, hapiSubject, sessionId: hapiSessionId, consent: true });
 		const freshProof = proof(freshChallenge, Math.floor(now / 1000));
-		await service.completeProofChallenge(freshProof.claims, freshProof.signature, context);
-		await service.setVerifiedAlias(context, randomUUID());
+		await service.completeProofChallenge(freshProof.claims, freshProof.signature,
+			{ ...context, sessionId: hapiSessionId });
+		const otpChallengeId = randomUUID();
+		await service.recordEmailChallenge(context, hapiSessionId, otpChallengeId);
+		expect(await service.emailChallengeMatchesSession(context, randomUUID(), otpChallengeId)).toBe(false);
+		await service.setVerifiedAlias(context, hapiSessionId, otpChallengeId, randomUUID());
 		await expect(service.resolveAlias(context)).resolves.toEqual({ email: config.expectedEmail, emailVerified: true });
 		await expect(service.resolveAlias({ ...context, clientId: "another-client" })).resolves.toBeUndefined();
 		await service.revoke(context);

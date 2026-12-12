@@ -92,6 +92,7 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 		await sandboxRepository.ensureSchema();
 		const expectedBase44AccountId = requireSetting("HAPI_B4B_BASE44_USER_ID");
 		const expectedEmail = requireSetting("HAPI_B4B_BASE44_EMAIL");
+		const base44Origin = requireSetting("HAPI_B4B_BASE44_ORIGIN").trim();
 		const sandboxService = new SandboxVerifiedEmailService(sandboxRepository, {
 			issuer: requireSetting("HAPI_B4B_BASE44_ISSUER"),
 			expectedBase44AccountId,
@@ -100,7 +101,7 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 		});
 		await registerSandboxVerifiedEmailRoutes(app, {
 			sessions: new HapiSessionService(), authority, service: sandboxService, verification: service,
-			subjects: identityRegistry,
+			subjects: identityRegistry, base44Origin,
 			enabled: () => configuration.getFeatureFlag("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", false)
 		});
 		sandboxEmailAliasResolver = (oidcSubject, clientId) =>

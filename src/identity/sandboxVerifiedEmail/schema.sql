@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS b4b_sandbox_proof_challenges (
 	key_id TEXT NOT NULL,
 	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
 	hapi_subject TEXT NOT NULL,
+	hapi_session_id UUID NOT NULL REFERENCES hapi_sessions(id),
 	tenant_id UUID NOT NULL REFERENCES tenants(id),
 	application_id UUID NOT NULL REFERENCES applications(id),
 	client_id TEXT NOT NULL,
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS b4b_sandbox_verified_email_bindings (
 	id UUID PRIMARY KEY,
 	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
 	hapi_subject UUID NOT NULL,
+	consented_session_id UUID NOT NULL REFERENCES hapi_sessions(id),
 	tenant_id UUID NOT NULL REFERENCES tenants(id),
 	application_id UUID NOT NULL REFERENCES applications(id),
 	client_id TEXT NOT NULL,
@@ -31,9 +33,12 @@ CREATE TABLE IF NOT EXISTS b4b_sandbox_verified_email_bindings (
 	alias_email TEXT,
 	alias_verified_at TIMESTAMPTZ,
 	alias_verification_id UUID REFERENCES verification_challenges(id),
+	pending_email_challenge_id UUID REFERENCES verification_challenges(id),
+	pending_email_session_id UUID REFERENCES hapi_sessions(id),
 	updated_at TIMESTAMPTZ NOT NULL,
 	CHECK ((alias_email IS NULL) = (alias_verified_at IS NULL)),
-	CHECK ((alias_email IS NULL) = (alias_verification_id IS NULL))
+	CHECK ((alias_email IS NULL) = (alias_verification_id IS NULL)),
+	CHECK ((pending_email_challenge_id IS NULL) = (pending_email_session_id IS NULL))
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS b4b_sandbox_binding_subject_active_idx

@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 export const SANDBOX_EMAIL_ALIAS_AUDIENCE = "urn:hapi:identity:verified-email-alias:eliteplus-sso-sandbox";
 export const SANDBOX_EMAIL_ALIAS_CLIENT_ID = "eliteplus-sso-sandbox";
 export const SANDBOX_EMAIL_ALIAS_PROOF_VERSION = 1;
+export const SANDBOX_EMAIL_ALIAS_PROOF_MESSAGE = "HAPI_B4B_VERIFIED_EMAIL_PROOF";
 
 export type SandboxProofClaims = {
 	v: 1;

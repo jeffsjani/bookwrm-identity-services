@@ -18,6 +18,7 @@ export type SandboxProofChallenge = {
 	keyId: string;
 	identitySubjectId: string;
 	hapiSubject: string;
+	hapiSessionId: string;
 	tenantId: string;
 	applicationId: string;
 	clientId: string;
@@ -33,6 +34,7 @@ export type SandboxAliasBinding = {
 	id: string;
 	identitySubjectId: string;
 	hapiSubject: string;
+	consentedSessionId: string;
 	tenantId: string;
 	applicationId: string;
 	clientId: string;
@@ -43,6 +45,8 @@ export type SandboxAliasBinding = {
 	aliasEmail?: string;
 	aliasVerifiedAt?: number;
 	aliasVerificationId?: string;
+	pendingEmailChallengeId?: string;
+	pendingEmailSessionId?: string;
 	updatedAt: number;
 };
 
@@ -53,6 +57,8 @@ export type SandboxAliasContext = {
 	clientId: string;
 };
 
+export type SandboxAliasSessionContext = SandboxAliasContext & { sessionId: string };
+
 export interface SandboxVerifiedEmailRepository {
 	createChallenge(challenge: SandboxProofChallenge): Promise<void>;
 	findChallenge(id: string): Promise<SandboxProofChallenge | undefined>;
@@ -60,7 +66,10 @@ export interface SandboxVerifiedEmailRepository {
 	findActiveBinding(context: SandboxAliasContext): Promise<SandboxAliasBinding | undefined>;
 	resolveAliasForOidcSubject(oidcSubject: string, clientId: string, base44AccountId: string, expectedEmail: string):
 		Promise<{ email: string; emailVerified: true } | undefined>;
-	setVerifiedAlias(context: SandboxAliasContext, email: string, verificationId: string, verifiedAt: number): Promise<boolean>;
+	recordEmailChallenge(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<boolean>;
+	emailChallengeMatchesSession(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<boolean>;
+	setVerifiedAlias(context: SandboxAliasContext, email: string, sessionId: string, challengeId: string,
+		verificationId: string, verifiedAt: number): Promise<boolean>;
 	revoke(context: SandboxAliasContext, revokedAt: number): Promise<boolean>;
 }
 
@@ -117,14 +126,15 @@ export class SandboxVerifiedEmailService {
 		for (const key of configuration.keys) assertSandboxProofSecret(key.secret);
 	}
 
-	async startProofChallenge(input: SandboxAliasContext & { hapiSubject: string; consent: boolean }): Promise<SandboxProofChallengeResponse> {
+	async startProofChallenge(input: SandboxAliasSessionContext & { hapiSubject: string; consent: boolean }): Promise<SandboxProofChallengeResponse> {
 		if (input.consent !== true) throw new SandboxVerifiedEmailError("CONSENT_REQUIRED");
 		if (input.clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID) throw new SandboxVerifiedEmailError("INVALID_PROOF");
 		if (await this.repository.findActiveBinding(input)) throw new SandboxVerifiedEmailError("ALREADY_BOUND");
 		const now = this.clock();
 		const challenge: SandboxProofChallenge = {
 			id: randomUUID(), keyId: this.configuration.keys[0].kid,
-			identitySubjectId: input.identitySubjectId, hapiSubject: input.hapiSubject, tenantId: input.tenantId,
+			identitySubjectId: input.identitySubjectId, hapiSubject: input.hapiSubject,
+			hapiSessionId: input.sessionId, tenantId: input.tenantId,
 			applicationId: input.applicationId, clientId: input.clientId,
 			base44AccountId: this.configuration.expectedBase44AccountId,
 			email: this.expectedEmail, nonce: randomBytes(32).toString("base64url"),
@@ -144,13 +154,14 @@ export class SandboxVerifiedEmailService {
 	async completeProofChallenge(
 		claims: SandboxProofClaims,
 		signature: string,
-		context: SandboxAliasContext
+		context: SandboxAliasSessionContext
 	): Promise<SandboxAliasBinding> {
 		const challenge = await this.repository.findChallenge(claims.challenge_id);
 		const now = this.clock();
 		if (!challenge || challenge.status !== "PENDING") throw new SandboxVerifiedEmailError("INVALID_PROOF");
 		if (challenge.expiresAt <= now) throw new SandboxVerifiedEmailError("CHALLENGE_EXPIRED");
-		if (challenge.identitySubjectId !== context.identitySubjectId || challenge.tenantId !== context.tenantId ||
+		if (challenge.identitySubjectId !== context.identitySubjectId || challenge.hapiSessionId !== context.sessionId ||
+			challenge.tenantId !== context.tenantId ||
 			challenge.applicationId !== context.applicationId || challenge.clientId !== context.clientId) {
 			throw new SandboxVerifiedEmailError("INVALID_PROOF");
 		}
@@ -171,6 +182,7 @@ export class SandboxVerifiedEmailService {
 		}
 		const binding: SandboxAliasBinding = {
 			id: randomUUID(), identitySubjectId: challenge.identitySubjectId, hapiSubject: challenge.hapiSubject,
+			consentedSessionId: challenge.hapiSessionId,
 			tenantId: challenge.tenantId,
 			applicationId: challenge.applicationId, clientId: challenge.clientId,
 			base44AccountId: challenge.base44AccountId, base44Email: challenge.email,
@@ -181,13 +193,26 @@ export class SandboxVerifiedEmailService {
 		return bound;
 	}
 
-	async setVerifiedAlias(context: SandboxAliasContext, verificationId: string): Promise<void> {
+	async recordEmailChallenge(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<void> {
+		if (!/^[0-9a-f-]{36}$/i.test(challengeId) ||
+			!await this.repository.recordEmailChallenge(context, sessionId, challengeId)) {
+			throw new SandboxVerifiedEmailError("NOT_BOUND");
+		}
+	}
+
+	async emailChallengeMatchesSession(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<boolean> {
+		return this.repository.emailChallengeMatchesSession(context, sessionId, challengeId);
+	}
+
+	async setVerifiedAlias(context: SandboxAliasContext, sessionId: string, challengeId: string, verificationId: string): Promise<void> {
 		const binding = await this.repository.findActiveBinding(context);
 		if (!binding || binding.base44Email !== this.expectedEmail || binding.clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID ||
+			binding.consentedSessionId !== sessionId || !/^[0-9a-f-]{36}$/i.test(challengeId) ||
 			!/^[0-9a-f-]{36}$/i.test(verificationId)) {
 			throw new SandboxVerifiedEmailError("NOT_BOUND");
 		}
-		if (!await this.repository.setVerifiedAlias(context, binding.base44Email, verificationId, this.clock())) {
+		if (!await this.repository.setVerifiedAlias(context, binding.base44Email, sessionId, challengeId,
+			verificationId, this.clock())) {
 			throw new SandboxVerifiedEmailError("NOT_BOUND");
 		}
 	}
@@ -198,6 +223,15 @@ export class SandboxVerifiedEmailService {
 
 	async isBound(context: SandboxAliasContext): Promise<boolean> {
 		return Boolean(await this.repository.findActiveBinding(context));
+	}
+
+	async getStatus(context: SandboxAliasContext): Promise<{ bound: boolean; emailVerified: boolean }> {
+		const binding = await this.repository.findActiveBinding(context);
+		return {
+			bound: Boolean(binding),
+			emailVerified: Boolean(binding?.aliasEmail && binding.aliasVerifiedAt &&
+				binding.aliasEmail === this.expectedEmail && binding.base44Email === this.expectedEmail)
+		};
 	}
 
 	async resolveAlias(context: SandboxAliasContext): Promise<{ email: string; emailVerified: true } | undefined> {
@@ -230,7 +264,7 @@ export class InMemorySandboxVerifiedEmailRepository implements SandboxVerifiedEm
 		const challenge = this.challenges.get(id);
 		if (!challenge || challenge.status !== "PENDING" || challenge.expiresAt <= now ||
 			challenge.identitySubjectId !== binding.identitySubjectId || challenge.tenantId !== binding.tenantId ||
-			challenge.hapiSubject !== binding.hapiSubject ||
+			challenge.hapiSubject !== binding.hapiSubject || challenge.hapiSessionId !== binding.consentedSessionId ||
 			challenge.applicationId !== binding.applicationId || challenge.clientId !== binding.clientId ||
 			challenge.base44AccountId !== binding.base44AccountId || challenge.email !== binding.base44Email) return undefined;
 		if ([...this.bindings.values()].some(existing => existing.status === "ACTIVE" &&
@@ -260,14 +294,38 @@ export class InMemorySandboxVerifiedEmailRepository implements SandboxVerifiedEm
 		return binding?.aliasEmail ? { email: binding.aliasEmail, emailVerified: true } : undefined;
 	}
 
-	async setVerifiedAlias(context: SandboxAliasContext, email: string, verificationId: string, verifiedAt: number): Promise<boolean> {
+	async recordEmailChallenge(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<boolean> {
 		const binding = [...this.bindings.values()].find(item => item.status === "ACTIVE" &&
 			item.identitySubjectId === context.identitySubjectId && item.tenantId === context.tenantId &&
-			item.applicationId === context.applicationId && item.clientId === context.clientId);
+			item.applicationId === context.applicationId && item.clientId === context.clientId &&
+			item.consentedSessionId === sessionId);
+		if (!binding) return false;
+		binding.pendingEmailChallengeId = challengeId;
+		binding.pendingEmailSessionId = sessionId;
+		return true;
+	}
+
+	async emailChallengeMatchesSession(context: SandboxAliasContext, sessionId: string, challengeId: string): Promise<boolean> {
+		return [...this.bindings.values()].some(item => item.status === "ACTIVE" &&
+			item.identitySubjectId === context.identitySubjectId && item.tenantId === context.tenantId &&
+			item.applicationId === context.applicationId && item.clientId === context.clientId &&
+			item.pendingEmailChallengeId === challengeId && item.pendingEmailSessionId === sessionId &&
+			item.consentedSessionId === sessionId);
+	}
+
+	async setVerifiedAlias(context: SandboxAliasContext, email: string, sessionId: string, challengeId: string,
+		verificationId: string, verifiedAt: number): Promise<boolean> {
+		const binding = [...this.bindings.values()].find(item => item.status === "ACTIVE" &&
+			item.identitySubjectId === context.identitySubjectId && item.tenantId === context.tenantId &&
+			item.applicationId === context.applicationId && item.clientId === context.clientId &&
+			item.consentedSessionId === sessionId && item.pendingEmailChallengeId === challengeId &&
+			item.pendingEmailSessionId === sessionId);
 		if (!binding) return false;
 		binding.aliasEmail = email;
 		binding.aliasVerifiedAt = verifiedAt;
 		binding.aliasVerificationId = verificationId;
+		delete binding.pendingEmailChallengeId;
+		delete binding.pendingEmailSessionId;
 		binding.updatedAt = verifiedAt;
 		this.audit.push({ type: "EMAIL_VERIFIED", bindingId: binding.id, occurredAt: verifiedAt, verificationId });
 		return true;
@@ -282,6 +340,8 @@ export class InMemorySandboxVerifiedEmailRepository implements SandboxVerifiedEm
 		delete binding.aliasEmail;
 		delete binding.aliasVerifiedAt;
 		delete binding.aliasVerificationId;
+		delete binding.pendingEmailChallengeId;
+		delete binding.pendingEmailSessionId;
 		binding.updatedAt = revokedAt;
 		this.audit.push({ type: "BINDING_REVOKED", bindingId: binding.id, occurredAt: revokedAt });
 		return true;
