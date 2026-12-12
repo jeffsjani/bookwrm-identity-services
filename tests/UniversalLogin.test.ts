@@ -49,7 +49,8 @@ import { PostgresPasskeyCredentialRepository } from "../src/identity/PostgresPas
 import { PostgresIdentitySubjectRepository } from "../src/identity/PostgresIdentitySubjectRepository.js";
 import { ELITEPLUS_CLIENT_ID } from "../src/identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { SANDBOX_CLIENT_ID } from "../src/identity/SandboxLease.js";
-import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE } from "../src/identity/sessions/HapiSessionService.js";
+import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
+import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
 import type { AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
@@ -121,6 +122,7 @@ function diagnosticEvents(logs: string[]): Array<Record<string, unknown>> {
 
 async function emailFixture(options: { emailInteractive?: boolean; clientId?: string; redirectUri?: string; console?: boolean; knownEmail?: string;
 	interactionStore?: AuthorizationInteractionStore; passkeyCredentials?: PostgresPasskeyCredentialRepository;
+	sessionService?: HapiSessionService;
 	ownershipPilot?: "allowed-subject" | "other-subject" } = {}) {
 	ensureOidcTestEnvironment();
 	const clientId = options.clientId ?? CLIENT_ID;
@@ -193,7 +195,8 @@ async function emailFixture(options: { emailInteractive?: boolean; clientId?: st
 		}))
 	} as unknown as AuthenticationProvider;
 	const oidc = new OIDCService({ authenticationProvider: provider, clients: [oidcClient], oidcClients: clients, clientAuthority: h1,
-		interactionStore: options.interactionStore, passkeyCredentials: options.passkeyCredentials });
+		interactionStore: options.interactionStore, passkeyCredentials: options.passkeyCredentials,
+		federation: options.sessionService ? { sessions: options.sessionService } : undefined });
 	if (options.ownershipPilot) oidc.configureElitePlusOwnershipPilot({
 		identitySubjectId: options.ownershipPilot === "allowed-subject" ? subject.id : randomUUID(),
 		tenantId, applicationId, clientId
@@ -877,6 +880,77 @@ describe("H6 Universal Login", () => {
 			expect(logged).not.toMatch(/[Mm]ember@[Ee]xample\.com/);
 			expect(logged).not.toContain(interaction.handle);
 		} finally { f.lookup.mockRestore(); await f.app.close(); }
+	});
+
+	it("adds a revocable email alias only to both OIDC surfaces for the sandbox client", async () => {
+		setFlag(true);
+		for (const clientId of [SANDBOX_CLIENT_ID, CLIENT_ID]) {
+			const redirectUri = `https://rp.example/${clientId}/callback`;
+			const sessionService = new HapiSessionService(new InMemoryHapiSessionRepository());
+			const f = await emailFixture({ clientId, redirectUri, sessionService });
+			let aliasActive = true;
+			let resolverCalls = 0;
+			try {
+				vi.stubEnv("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", "true");
+				if (clientId === SANDBOX_CLIENT_ID) {
+					const leaseStart = Date.now() - 30_000;
+					const leaseEnd = Date.now() + 10 * 60_000;
+					vi.stubEnv("HAPI_SSO_SANDBOX_STARTS_AT", new Date(leaseStart).toISOString());
+					vi.stubEnv("HAPI_SSO_SANDBOX_EXPIRES_AT", new Date(leaseEnd).toISOString());
+					vi.stubEnv("HAPI_EMAIL_APPLICATION_ALLOWLISTS", JSON.stringify([{
+						applicationId: f.applicationId, tenantId: f.tenantId, emails: [KNOWN_EMAIL], enabled: true
+					}]));
+				}
+				configuration.reload();
+				f.oidc.configureSandboxVerifiedEmailAliasResolver(async oidcSubject => {
+					resolverCalls += 1;
+					return aliasActive && oidcSubject === f.subject.oidcSubject
+						? { email: "jeffjani@gmail.com", emailVerified: true } : undefined;
+				});
+
+				const verifier = `sandbox-alias-${clientId}-${randomUUID()}`;
+				const overrides = { client_id: clientId, redirect_uri: redirectUri };
+				const interaction = await beginInteraction(f, verifier, overrides);
+				expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+				const completed = await submitCode(f, interaction, f.delivery.messages[0].code);
+				expect(completed.statusCode).toBe(303);
+				const sessionCookies = setCookies(completed);
+				if (clientId === SANDBOX_CLIENT_ID) {
+					expect(sessionCookies.some(cookie => cookie.startsWith(`${HAPI_SESSION_COOKIE}=`))).toBe(true);
+					expect(sessionCookies.some(cookie => cookie.startsWith(`${HAPI_CSRF_COOKIE}=`))).toBe(true);
+				} else {
+					expect(sessionCookies.some(cookie => cookie.startsWith(`${HAPI_SESSION_COOKIE}=`))).toBe(false);
+				}
+				const callback = new URL(completed.headers.location as string);
+				const token = await f.app.inject({ method: "POST", url: "/token", headers: f.basic,
+					payload: { grant_type: "authorization_code", code: callback.searchParams.get("code")!,
+						redirect_uri: redirectUri, code_verifier: verifier } });
+				expect(token.statusCode, token.body).toBe(200);
+				const idTokenClaims = decodeJwt(token.json().id_token);
+				expect(idTokenClaims).toMatchObject({ sub: f.subject.oidcSubject, email: KNOWN_EMAIL, email_verified: true });
+				const userinfo = await f.app.inject({ method: "GET", url: "/userinfo",
+					headers: { authorization: `Bearer ${token.json().access_token}` } });
+				expect(userinfo.statusCode, userinfo.body).toBe(200);
+				expect(userinfo.json()).toMatchObject({ sub: f.subject.oidcSubject, email: KNOWN_EMAIL, email_verified: true });
+				if (clientId === SANDBOX_CLIENT_ID) {
+					expect(idTokenClaims).toMatchObject({ email_alias: "jeffjani@gmail.com", email_alias_verified: true });
+					expect(userinfo.json()).toMatchObject({ email_alias: "jeffjani@gmail.com", email_alias_verified: true });
+					aliasActive = false;
+					const afterRevocation = await f.app.inject({ method: "GET", url: "/userinfo",
+						headers: { authorization: `Bearer ${token.json().access_token}` } });
+					expect(afterRevocation.json()).not.toHaveProperty("email_alias");
+				} else {
+					expect(idTokenClaims).not.toHaveProperty("email_alias");
+					expect(userinfo.json()).not.toHaveProperty("email_alias");
+					expect(resolverCalls).toBe(0);
+				}
+			} finally {
+				f.lookup.mockRestore();
+				await f.app.close();
+				vi.unstubAllEnvs();
+				configuration.reload();
+			}
+		}
 	});
 
 	it.each(["allowed-subject", "other-subject"] as const)(

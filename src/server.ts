@@ -151,6 +151,9 @@ emailAuthentication = await configureEmailVerification(app);
 const registration = await configureRegistration(app);
 emailAuthentication?.configureRegistration(registration);
 if (emailAuthentication) oidcService.configureEmailAuthentication(emailAuthentication);
+if (emailAuthentication?.sandboxEmailAliasResolver) {
+	 oidcService.configureSandboxVerifiedEmailAliasResolver(emailAuthentication.sandboxEmailAliasResolver);
+}
 await configureFaceSetupCeremony(app, faceEnrollment, emailAuthentication);
 await oidcService.registerEndpoints(app);
 await registerStagingTestConsole(app, { issuer, env: process.env });

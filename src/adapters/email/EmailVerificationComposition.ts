@@ -23,16 +23,30 @@ import type { VerificationChallengeRepository } from "../../email/VerificationCh
 import { normalizeEmail } from "../../email/EmailNormalizationService.js";
 import { emailPilotAllowlistFromEnvironment } from "../../email/EmailPilotAllowlist.js";
 import { HAPI_PRODUCTION_ISSUER } from "../../config/IssuerPolicy.js";
+import { configuration } from "../../config/ConfigurationService.js";
 import { RegistrationError } from "../../registration/RegistrationTypes.js";
 import type { RegistrationService } from "../../registration/RegistrationService.js";
 import { identityRegistry, type IdentityRegistry } from "../../identity/IdentityRegistry.js";
 import type { IdentitySubject } from "../../models/IdentitySubject.js";
+import { HapiSessionService } from "../../identity/sessions/HapiSessionService.js";
+import { PostgresSandboxVerifiedEmailRepository } from "../../identity/sandboxVerifiedEmail/PostgresSandboxVerifiedEmailRepository.js";
+import { SandboxVerifiedEmailService } from "../../identity/sandboxVerifiedEmail/SandboxVerifiedEmailService.js";
+import { SANDBOX_EMAIL_ALIAS_CLIENT_ID } from "../../identity/sandboxVerifiedEmail/SandboxProofContract.js";
+import { registerSandboxVerifiedEmailRoutes } from "../../routes/sandboxVerifiedEmail.js";
 
 export async function configureEmailVerification(app: FastifyInstance, env = process.env): Promise<ConfiguredEmailOIDCHandoff | undefined> {
 	const production = env.OIDC_ISSUER?.trim() === HAPI_PRODUCTION_ISSUER;
+	if (env.HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED !== undefined &&
+		!["true", "false"].includes(env.HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED)) {
+		throw new Error("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED must be true or false");
+	}
+	const sandboxAliasEnabled = env.HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED === "true";
 	if (env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== undefined &&
 		!["true", "false"].includes(env.HAPI_EMAIL_AUTHENTICATION_ENABLED)) {
 		throw new Error("HAPI_EMAIL_AUTHENTICATION_ENABLED must be true or false");
+	}
+	if (sandboxAliasEnabled && env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true") {
+		throw new Error("B4B sandbox verified email requires HAPI email authentication and H2 verification");
 	}
 	if (production && env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true") return;
 	if (env.HAPI_EMAIL_AUTHENTICATION_ENABLED === "true" && !env.HAPI_EMAIL_PROVIDER) {
@@ -65,6 +79,34 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 	};
 	await registerEmailVerificationRoutes(app, service, authority);
 	await registerResendWebhook(app, service, webhookSecret);
+	let sandboxEmailAliasResolver: ConfiguredEmailOIDCHandoff["sandboxEmailAliasResolver"];
+	if (sandboxAliasEnabled) {
+		const sandboxKeyId = requireSetting("HAPI_B4B_SANDBOX_PROOF_KEY_ID").trim();
+		const sandboxSecret = requireSetting("HAPI_B4B_SANDBOX_PROOF_SECRET");
+		const b3KeyIds = [env.HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID, env.HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_KEY_ID_NEXT];
+		const b3Secrets = [env.HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET, env.HAPI_ELITEPLUS_OWNERSHIP_BRIDGE_SECRET_NEXT];
+		if (!sandboxKeyId || b3KeyIds.includes(sandboxKeyId) || b3Secrets.includes(sandboxSecret)) {
+			throw new Error("B4B sandbox proof key must be fresh and distinct from B3 bridge keys");
+		}
+		const sandboxRepository = new PostgresSandboxVerifiedEmailRepository(pool);
+		await sandboxRepository.ensureSchema();
+		const expectedBase44AccountId = requireSetting("HAPI_B4B_BASE44_USER_ID");
+		const expectedEmail = requireSetting("HAPI_B4B_BASE44_EMAIL");
+		const sandboxService = new SandboxVerifiedEmailService(sandboxRepository, {
+			issuer: requireSetting("HAPI_B4B_BASE44_ISSUER"),
+			expectedBase44AccountId,
+			expectedEmail,
+			keys: [{ kid: sandboxKeyId, secret: sandboxSecret }]
+		});
+		await registerSandboxVerifiedEmailRoutes(app, {
+			sessions: new HapiSessionService(), authority, service: sandboxService, verification: service,
+			subjects: identityRegistry,
+			enabled: () => configuration.getFeatureFlag("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", false)
+		});
+		sandboxEmailAliasResolver = (oidcSubject, clientId) =>
+			sandboxRepository.resolveAliasForOidcSubject(oidcSubject, clientId,
+				expectedBase44AccountId, sandboxService.getAliasEmail());
+	}
 	const authenticationRepository = new PostgresEmailAuthenticationRepository(pool);
 	await authenticationRepository.ensureSchema();
 	if (env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true") return;
@@ -76,6 +118,7 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 		subjects: identityRegistry
 	};
 	return {
+		...(sandboxEmailAliasResolver ? { sandboxEmailAliasResolver } : {}),
 		async consume(request, result, clientId) {
 			const authorized = await authorizeH1Client(request, authority);
 			if (authorized.clientId !== clientId) throw new EmailAuthenticationError();
@@ -90,6 +133,8 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 
 export type ConfiguredEmailOIDCHandoff = EmailOIDCHandoff & {
 	configureRegistration(registration?: RegistrationService): void;
+	sandboxEmailAliasResolver?: (oidcSubject: string, clientId: string) =>
+		Promise<{ email: string; emailVerified: true } | undefined>;
 };
 
 export type InteractiveEmailRegistration = {
