@@ -83,6 +83,9 @@ function sandboxAliasPageScript(base44Origin: string): string {
 	const boundStage = document.getElementById("bound-stage");
 	const consent = document.getElementById("alias-consent");
 	const linkButton = document.getElementById("link-base44");
+	const copiedProof = document.getElementById("copied-proof");
+	const verifyCopiedProof = document.getElementById("verify-copied-proof");
+	const importStatus = document.getElementById("proof-import-status");
 	const sendCodeButton = document.getElementById("send-alias-code");
 	const codeForm = document.getElementById("alias-code-form");
 	const codeInput = document.getElementById("alias-code");
@@ -93,10 +96,10 @@ function sandboxAliasPageScript(base44Origin: string): string {
 	let popupMonitor = null;
 	let proofPending = false;
 
-	function message(text, isError = false) {
-		status.textContent = text;
-		status.classList.toggle("error", isError);
-		status.classList.toggle("notice", !isError);
+	function message(text, isError = false, target = status) {
+		target.textContent = text;
+		target.classList.toggle("error", isError);
+		target.classList.toggle("notice", !isError);
 	}
 
 	async function request(path, body) {
@@ -112,6 +115,9 @@ function sandboxAliasPageScript(base44Origin: string): string {
 	}
 
 	function showBoundState(emailVerified, codeSent = false) {
+		copiedProof.value = "";
+		importStatus.textContent = "";
+		importStatus.classList.remove("notice", "error");
 		consentStage.hidden = true;
 		boundStage.hidden = false;
 		sendCodeButton.hidden = emailVerified || codeSent;
@@ -135,15 +141,52 @@ function sandboxAliasPageScript(base44Origin: string): string {
 		}
 	}
 
+	function clearProofPopup() {
+		if (popup && !popup.closed) popup.close();
+		if (popupMonitor) window.clearInterval(popupMonitor);
+		popupMonitor = null;
+		popup = null;
+		challengeId = null;
+	}
+
+	async function verifyProof(proof, fromPopup) {
+		const target = fromPopup ? status : importStatus;
+		proofPending = true;
+		verifyCopiedProof.disabled = true;
+		message("Checking Base44 account ownership with HAPI…", false, target);
+		try {
+			const result = await request("/proof", proof);
+			if (result.bound !== true) throw new Error("proof_not_accepted");
+		} catch (error) {
+			if (fromPopup) {
+				clearProofPopup();
+				linkButton.disabled = false;
+				message("HAPI could not verify the Base44 proof. No account was linked.", true);
+			} else if (["authentication_required", "csrf_invalid", "step_up_required", "application_not_authorized"].includes(error.message)) {
+				message("Your HAPI ID session could not be verified. Sign in again through HAPI ID SSO Test and start a new Base44 verification.", true, target);
+			} else {
+				message("HAPI did not accept this proof. It may be expired or invalid. Close the Base44 window and choose Continue to Base44 verification for a fresh challenge.", true, target);
+			}
+			return;
+		} finally {
+			proofPending = false;
+			verifyCopiedProof.disabled = false;
+		}
+		clearProofPopup();
+		showBoundState(false);
+		message("Base44 account ownership verified. Next, verify its email with HAPI.");
+	}
+
 	consent.addEventListener("change", () => { linkButton.disabled = !consent.checked; });
 	linkButton.addEventListener("click", async () => {
-		if (!consent.checked || linkButton.disabled) return;
+		if (!consent.checked || linkButton.disabled || proofPending) return;
 		popup = window.open("about:blank", "hapi-b4b-base44-proof", "popup,width=520,height=720");
 		if (!popup) {
 			message("Allow the Base44 verification window, then try again.", true);
 			return;
 		}
 		linkButton.disabled = true;
+		verifyCopiedProof.disabled = true;
 		message("Preparing the secure Base44 verification…");
 		popupMonitor = window.setInterval(() => {
 			if (popup && popup.closed && !proofPending) {
@@ -164,12 +207,11 @@ function sandboxAliasPageScript(base44Origin: string): string {
 			popup.location.replace(destination.href);
 			message("Confirm the signed-in Base44 account in the new window.");
 		} catch {
-			if (popup && !popup.closed) popup.close();
-			if (popupMonitor) window.clearInterval(popupMonitor);
-			popupMonitor = null;
-			popup = null;
+			clearProofPopup();
 			linkButton.disabled = false;
 			message("HAPI could not start Base44 verification. Sign in again and retry.", true);
+		} finally {
+			verifyCopiedProof.disabled = false;
 		}
 	});
 
@@ -178,28 +220,38 @@ function sandboxAliasPageScript(base44Origin: string): string {
 		const data = event.data;
 		if (!data || data.type !== proofMessageType || !data.claims ||
 			data.claims.challenge_id !== challengeId || typeof data.signature !== "string") return;
-		proofPending = true;
-		message("Checking Base44 account ownership with HAPI…");
-		try {
-			await request("/proof", { claims: data.claims, signature: data.signature });
-			if (popup && !popup.closed) popup.close();
-			if (popupMonitor) window.clearInterval(popupMonitor);
-			popupMonitor = null;
-			popup = null;
-			challengeId = null;
-			showBoundState(false);
-			message("Base44 account ownership verified. Next, verify its email with HAPI.");
-		} catch {
-			if (popup && !popup.closed) popup.close();
-			if (popupMonitor) window.clearInterval(popupMonitor);
-			popupMonitor = null;
-			popup = null;
-			challengeId = null;
-			proofPending = false;
-			linkButton.disabled = false;
-			message("HAPI could not verify the Base44 proof. No account was linked.", true);
-		}
+		await verifyProof({ claims: data.claims, signature: data.signature }, true);
 	});
+
+	verifyCopiedProof.addEventListener("click", async () => {
+		if (proofPending) return;
+		const copied = copiedProof.value;
+		copiedProof.value = "";
+		if (!consent.checked) {
+			message("Confirm your consent on this HAPI page before verifying a copied proof.", true, importStatus);
+			return;
+		}
+		if (copied.length > 8192) {
+			message("The pasted proof is too large. Copy only the signed JSON using Copy proof JSON in Base44.", true, importStatus);
+			return;
+		}
+		const invalidCopy = "Paste the complete signed JSON from Copy proof JSON in Base44.";
+		let envelope;
+		try {
+			envelope = JSON.parse(copied);
+		} catch {
+			message(invalidCopy, true, importStatus);
+			return;
+		}
+		if (!envelope || envelope.type !== proofMessageType || Object.keys(envelope).length !== 3 ||
+			!envelope.claims || typeof envelope.claims !== "object" || Array.isArray(envelope.claims) ||
+			typeof envelope.signature !== "string" || !/^[0-9a-f]{64}$/.test(envelope.signature)) {
+			message(invalidCopy, true, importStatus);
+			return;
+		}
+		await verifyProof({ claims: envelope.claims, signature: envelope.signature }, false);
+	});
+	window.addEventListener("pagehide", () => { copiedProof.value = ""; });
 
 	sendCodeButton.addEventListener("click", async () => {
 		sendCodeButton.disabled = true;
@@ -262,7 +314,13 @@ function renderSandboxAliasPage(input: { primaryEmail: string; base44Email: stri
 		body: `<p>HAPI ID account: <strong>${escapeHtml(input.primaryEmail)}</strong></p>
 <p>Base44 sandbox account: <strong>${escapeHtml(input.base44Email)}</strong></p>
 <div id="consent-stage" hidden><label><input id="alias-consent" type="checkbox"> I consent to link the authenticated Base44 sandbox account to this HAPI ID and share its independently verified email with HAPI ID SSO Test. My primary HAPI email will not change.</label>
-<button id="link-base44" type="button" disabled>Continue to Base44 verification</button></div>
+<button id="link-base44" type="button" disabled>Continue to Base44 verification</button>
+<details><summary>Paste signed Base44 proof</summary>
+<p id="proof-import-instructions">If the link does not complete automatically, click <strong>Copy proof JSON</strong> in Base44, paste it directly into this HAPI page, and verify it immediately. The proof usually lasts about a minute. Do not share it.</p>
+<label for="copied-proof">Signed Base44 proof JSON</label>
+<textarea id="copied-proof" rows="5" cols="28" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" translate="no" aria-describedby="proof-import-instructions"></textarea>
+<button id="verify-copied-proof" class="secondary" type="button">Verify copied proof</button>
+<div id="proof-import-status" role="status" aria-live="polite"></div></details></div>
 <div id="bound-stage" hidden><button id="send-alias-code" type="button">Send HAPI email code</button>
 <form id="alias-code-form" hidden><label for="alias-code">HAPI verification code</label><input id="alias-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required><button id="verify-alias-code" type="submit">Verify email</button></form>
 <button id="revoke-alias" class="secondary" type="button" hidden>Revoke sandbox connection</button></div>
