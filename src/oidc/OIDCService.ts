@@ -97,6 +97,7 @@ import type { ElitePlusOwnershipPilotScope } from "../identity/ownershipProof/El
 import type { HapiSession, HapiSessionAuthenticationMethod } from "../models/HapiSession.js";
 import type { IdentitySubject } from "../models/IdentitySubject.js";
 import type { AuthenticationMethod } from "../models/Application.js";
+import { SANDBOX_EMAIL_ALIAS_CLIENT_ID } from "../identity/sandboxVerifiedEmail/SandboxProofContract.js";
 
 // __Host- prefix: Secure, host-only, Path=/ — the interaction handle cannot be scoped to another domain.
 const UNIVERSAL_LOGIN_COOKIE = "__Host-hapi_login";
@@ -260,6 +261,8 @@ export class OIDCService {
 		private readonly options: OIDCServiceOptions;
 		private readonly authenticationProvider: AuthenticationProvider;
 		private emailAuthentication?: EmailOIDCHandoff;
+		private sandboxEmailAliasResolver?: (oidcSubject: string, clientId: string) =>
+			Promise<{ email: string; emailVerified: true } | undefined>;
 		private readonly oidcClients: OIDCClientRepository;
 		private readonly clientAuthority: H1ClientAuthority;
 		private readonly claimsService: ClaimsService;
@@ -317,6 +320,10 @@ export class OIDCService {
 
 		configureEmailAuthentication(handoff: EmailOIDCHandoff): void {
 				this.emailAuthentication = handoff;
+		}
+
+		configureSandboxVerifiedEmailAliasResolver(resolver: NonNullable<OIDCService["sandboxEmailAliasResolver"]>): void {
+				this.sandboxEmailAliasResolver = resolver;
 		}
 
 		configureElitePlusOwnershipPilot(scope: ElitePlusOwnershipPilotScope): void {
@@ -740,9 +747,12 @@ export class OIDCService {
 								});
 
 								// Release Patch 6.1: resolve current claims live from the Identity Registry, not from the access token record.
-								const currentClaims = await this.resolveCurrentClaims(tokenRecord.sub);
+									const currentClaims = await this.resolveClaimsForClient(tokenRecord.sub,
+										tokenRecord.clientId, tokenRecord.scope);
 								try {
-										await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, currentClaims);
+									await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, {
+										email: currentClaims.primaryEmail, emailVerified: currentClaims.primaryEmailVerified
+									});
 										requireSandboxLeaseBinding(clientId, tokenRecord.sandboxLease);
 								} catch (err) {
 										if (!(err instanceof VerificationError)) throw err;
@@ -753,7 +763,9 @@ export class OIDCService {
 										sub: tokenRecord.sub,
 										...(currentClaims.email !== undefined ? { email: currentClaims.email } : {}),
 										...(currentClaims.emailVerified !== undefined ? { email_verified: currentClaims.emailVerified } : {}),
-										...(currentClaims.name !== undefined ? { name: currentClaims.name } : {})
+										...(currentClaims.name !== undefined ? { name: currentClaims.name } : {}),
+										...(currentClaims.emailAlias !== undefined ? { email_alias: currentClaims.emailAlias } : {}),
+										...(currentClaims.emailAliasVerified !== undefined ? { email_alias_verified: currentClaims.emailAliasVerified } : {})
 								};
 								return userInfoResponse;
 						} catch (err) {
@@ -985,7 +997,7 @@ export class OIDCService {
 								}
 								// Release Patch 6.1: the code only carries userId/userSub -- mutable claims are re-resolved live from the
 								// Identity Registry here, so an Identity Registry update after code issuance is never missed.
-							const currentClaims = await this.resolveCurrentClaims(codeRecord.userSub);
+							const currentClaims = await this.resolveClaimsForClient(codeRecord.userSub, clientId, codeRecord.scope);
 							const authenticatedUser: AuthenticatedUser = {
 									id: codeRecord.userId,
 									sub: codeRecord.userSub,
@@ -1071,11 +1083,15 @@ export class OIDCService {
 							...(claims.email !== undefined ? { email: claims.email } : {}),
 							...(claims.emailVerified !== undefined ? { emailVerified: claims.emailVerified } : {}),
 								...(claims.name !== undefined ? { name: claims.name } : {}),
+									...(currentClaims.emailAlias !== undefined ? { emailAlias: currentClaims.emailAlias } : {}),
+									...(currentClaims.emailAliasVerified !== undefined ? { emailAliasVerified: currentClaims.emailAliasVerified } : {}),
 							iat: now,
 							exp: now + 300
 						});
 
-							await this.requireSandboxSubject(clientId, codeRecord.userSub, codeRecord.authenticationMethod, currentClaims);
+							await this.requireSandboxSubject(clientId, codeRecord.userSub, codeRecord.authenticationMethod, {
+								email: currentClaims.primaryEmail, emailVerified: currentClaims.primaryEmailVerified
+							});
 							requireSandboxLeaseBinding(clientId, codeRecord.sandboxLease);
 							reply.code(200);
 							this.metrics.tokensIssued += 1;
@@ -2689,6 +2705,31 @@ export class OIDCService {
 				};
 		}
 
+		private async resolveClaimsForClient(oidcSubject: string, clientId: string, scope: string): Promise<{
+			email?: string;
+			emailVerified?: boolean;
+			name?: string;
+			emailAlias?: string;
+			emailAliasVerified?: boolean;
+			primaryEmail?: string;
+			primaryEmailVerified?: boolean;
+		}> {
+			const canonical = await this.resolveCurrentClaims(oidcSubject);
+			const claims = { ...canonical, primaryEmail: canonical.email, primaryEmailVerified: canonical.emailVerified };
+			if (clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID || !scope.split(/\s+/).includes("email") ||
+				!featureFlags.isSandboxVerifiedEmailAliasEnabled() ||
+				!this.sandboxEmailAliasResolver) return claims;
+			const alias = await this.sandboxEmailAliasResolver(oidcSubject, clientId);
+			if (!alias?.emailVerified || typeof alias.email !== "string" || alias.email.trim().length === 0) return claims;
+			return {
+				...claims,
+				email: alias.email,
+				emailVerified: true,
+				emailAlias: alias.email,
+				emailAliasVerified: true
+			};
+		}
+
 		// Release Patch 6.2: read-only diagnostics snapshot for /diagnostics/claims -- reuses resolveCurrentClaims
 		// and claimsService.toOIDCClaims (the exact code paths /token and /userinfo run) rather than duplicating them.
 		async getClaimsSnapshot(oidcSubject: string): Promise<{
@@ -2937,7 +2978,9 @@ export class OIDCService {
 		// session issuance or continuation for other clients.
 		private async maybeEstablishSession(request: FastifyRequest, principal: AuthenticatedUser,
 				clientId: string, elitePlusPilot = false): Promise<string[] | undefined> {
-				if ((!elitePlusPilot && !featureFlags.isPersistentSessionsEnabled()) ||
+				const sandboxAliasSession = clientId === SANDBOX_EMAIL_ALIAS_CLIENT_ID &&
+					featureFlags.isSandboxVerifiedEmailAliasEnabled() && principal.authenticationMethod === "HAPI_EMAIL";
+				if ((!elitePlusPilot && !sandboxAliasSession && !featureFlags.isPersistentSessionsEnabled()) ||
 						!principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
 						return undefined;
 				}
@@ -2952,7 +2995,7 @@ export class OIDCService {
 								...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
 								...(supersedes !== undefined ? { supersedesSessionToken: supersedes } : {})
 						});
-						return (elitePlusPilot || featureFlags.isAccountLinkingApiEnabled())
+						return (elitePlusPilot || sandboxAliasSession || featureFlags.isAccountLinkingApiEnabled())
 								? [established.setCookie, established.csrfCookie] : [established.setCookie];
 				} catch (error) {
 						request.log.error({ event: "HAPI_SESSION_ESTABLISH_FAILED" }, "Failed to establish HAPI session");
@@ -3114,6 +3157,8 @@ export class OIDCService {
 		email?: string;
 			emailVerified?: boolean;
 			name?: string;
+				emailAlias?: string;
+				emailAliasVerified?: boolean;
 			iat: number;
 			exp: number;
 			authenticationMethod?: AuthenticatedUser["authenticationMethod"];
@@ -3128,6 +3173,8 @@ export class OIDCService {
 				...(input.email !== undefined ? { email: input.email } : {}),
 				...(input.emailVerified !== undefined ? { email_verified: input.emailVerified } : {}),
 				...(input.name !== undefined ? { name: input.name } : {}),
+							...(input.emailAlias !== undefined ? { email_alias: input.emailAlias } : {}),
+							...(input.emailAliasVerified !== undefined ? { email_alias_verified: input.emailAliasVerified } : {}),
 				iat: input.iat,
 				exp: input.exp,
 				...(input.authenticationMethod && input.authenticatedAt ? {
@@ -3158,6 +3205,8 @@ export class OIDCService {
 			email?: string;
 			emailVerified?: boolean;
 			name?: string;
+					emailAlias?: string;
+					emailAliasVerified?: boolean;
 			iat: number;
 			exp: number;
 			authenticationMethod?: AuthenticatedUser["authenticationMethod"];

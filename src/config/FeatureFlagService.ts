@@ -57,6 +57,10 @@ export class FeatureFlagService {
 				return configuration.getFeatureFlag("HAPI_ACCOUNT_LINKING_API_ENABLED", false);
 		}
 
+		isSandboxVerifiedEmailAliasEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", false);
+		}
+
 		isMemberPortalEnabled(): boolean {
 				return configuration.getFeatureFlag("HAPI_MEMBER_PORTAL_ENABLED", false);
 		}

@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS verification_challenges (
 	tenant_id UUID NOT NULL REFERENCES tenants(id),
 	application_id UUID REFERENCES applications(id),
 	channel TEXT NOT NULL CHECK (channel = 'EMAIL'),
-	purpose TEXT NOT NULL CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION')),
+	purpose TEXT NOT NULL CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION', 'SANDBOX_ALIAS')),
 	destination_normalized TEXT NOT NULL,
 	destination_hash TEXT NOT NULL,
 	code_hash TEXT NOT NULL,
@@ -53,10 +53,10 @@ BEGIN
 	IF NOT EXISTS (
 		SELECT 1 FROM pg_constraint WHERE conrelid='verification_challenges'::regclass
 		AND conname='verification_challenges_purpose_check'
-		AND pg_get_constraintdef(oid) LIKE '%AUTHENTICATION%'
+		AND pg_get_constraintdef(oid) LIKE '%SANDBOX_ALIAS%'
 	) THEN
 		ALTER TABLE verification_challenges DROP CONSTRAINT IF EXISTS verification_challenges_purpose_check;
 		ALTER TABLE verification_challenges ADD CONSTRAINT verification_challenges_purpose_check
-			CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION'));
+			CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION', 'SANDBOX_ALIAS'));
 	END IF;
 END $$;
