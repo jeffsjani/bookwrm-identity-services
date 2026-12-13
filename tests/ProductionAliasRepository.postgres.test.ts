@@ -330,6 +330,83 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 		})).resolves.toBeUndefined();
 	});
 
+	it.each([
+		["identity_subject_id", "reassigned owner"],
+		["external_account_id", "reassigned Base44 account"]
+	] as const)("revokes terminally when the active B3 link's %s is changed in place (%s)", async column => {
+		const fixture = await createFixture();
+		const other = await createFixture();
+		const id = await insertAlias(fixture, `${randomUUID()}@synthetic.test`);
+		await isolatedPool.query("DELETE FROM application_account_links WHERE id=$1", [other.accountLinkId]);
+		const original = column === "identity_subject_id" ? fixture.identitySubjectId : fixture.externalAccountId;
+		const replacement = column === "identity_subject_id" ? other.identitySubjectId : `base44-${randomUUID()}`;
+		await isolatedPool.query(`UPDATE application_account_links SET ${column}=$2 WHERE id=$1`, [fixture.accountLinkId, replacement]);
+		await isolatedPool.query(`UPDATE application_account_links SET ${column}=$2 WHERE id=$1`, [fixture.accountLinkId, original]);
+		const binding = await isolatedPool.query("SELECT status, revocation_reason FROM application_verified_email_bindings WHERE id=$1", [id]);
+		expect(binding.rows).toEqual([{ status: "REVOKED", revocation_reason: "b3_link_revoked" }]);
+		const audit = await isolatedPool.query("SELECT event_type FROM application_verified_email_audit WHERE binding_id=$1 ORDER BY occurred_at", [id]);
+		expect(audit.rows.map(row => row.event_type)).toEqual(["ACTIVATED", "B3_LINK_REVOKED"]);
+		await expect(repository.resolveActiveAlias({
+			oidcSubject: fixture.oidcSubject, identitySubjectId: fixture.identitySubjectId,
+			tenantId, applicationId, clientId: "eliteplus-web"
+		})).resolves.toBeUndefined();
+	});
+
+	it("enforces active Base44 account uniqueness independently of the guard trigger", async () => {
+		const fixture = await createFixture();
+		const other = await createFixture();
+		const id = await insertAlias(fixture, `${randomUUID()}@synthetic.test`);
+		const client = await isolatedPool.connect();
+		try {
+			await client.query("BEGIN");
+			await client.query("SET LOCAL session_replication_role = replica");
+			await expect(client.query(`INSERT INTO application_verified_email_bindings
+				SELECT gen_random_uuid(), $2, $3, tenant_id, application_id, client_id, $4, external_account_id,
+				'other-account@synthetic.test', base44_email_verified, 'other-account@synthetic.test', $5,
+				base44_attested_at, base44_attestation_valid_until, $6, hapi_verified_at, $7, consent_version,
+				consented_at, expires_at, status, revoked_at, revocation_reason, created_at, updated_at
+				FROM application_verified_email_bindings WHERE id=$1`,
+			[id, other.identitySubjectId, other.oidcSubject, other.accountLinkId, `attestation-${randomUUID()}`,
+				other.verificationId, other.sessionId]))
+				.rejects.toMatchObject({ code: "23505", constraint: "application_verified_email_account_active_idx" });
+		} finally {
+			await client.query("ROLLBACK");
+			client.release();
+		}
+	});
+
+	const postActivationDrift = [
+		["suspended tenant", "UPDATE tenants SET status='suspended' WHERE id=$1", "tenant"],
+		["suspended application", "UPDATE applications SET status='suspended' WHERE id=$1", "application"],
+		["suspended client", "UPDATE oidc_clients SET status='suspended' WHERE client_id=$1", "client"],
+		["moved client", "UPDATE oidc_clients SET application_id=$2 WHERE client_id=$1", "client"],
+		["suspended subject", "UPDATE identity_subjects SET status='SUSPENDED' WHERE id=$1", "subject"],
+		["unverified subject email", "UPDATE identity_subjects SET email_verified=FALSE WHERE id=$1", "subject"],
+		["changed OTP purpose", "UPDATE verification_challenges SET purpose='RECOVERY' WHERE id=$1", "verification"],
+		["changed OTP destination", "UPDATE verification_challenges SET destination_normalized='other@synthetic.test' WHERE id=$1", "verification"]
+	] as const;
+
+	it.each(postActivationDrift)("fails closed at live lookup after post-activation %s", async (_name, sql, target) => {
+		const fixture = await createFixture();
+		await insertAlias(fixture, `${randomUUID()}@synthetic.test`);
+		const context = { oidcSubject: fixture.oidcSubject, identitySubjectId: fixture.identitySubjectId,
+			tenantId, applicationId, clientId: "eliteplus-web" };
+		const client = await isolatedPool.connect();
+		try {
+			await client.query("BEGIN");
+			const targetId = { tenant: tenantId, application: applicationId, client: "eliteplus-web",
+				subject: fixture.identitySubjectId, verification: fixture.verificationId }[target];
+			await client.query(sql, sql.includes("$2") ? [targetId, otherApplicationId] : [targetId]);
+			await expect(new PostgresProductionAliasRepository(client).resolveActiveAlias(context)).resolves.toBeUndefined();
+		} finally {
+			await client.query("ROLLBACK");
+			client.release();
+		}
+		await expect(repository.resolveActiveAlias(context)).resolves.toEqual({
+			email: expect.stringMatching(/@synthetic\.test$/), emailVerified: true
+		});
+	});
+
 	async function createSession(identitySubjectId: string, clientId: string | null = "eliteplus-web",
 		status = "active"): Promise<string> {
 		const sessionId = randomUUID();

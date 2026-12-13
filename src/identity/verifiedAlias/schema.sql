@@ -228,7 +228,12 @@ CREATE TRIGGER application_verified_email_binding_audit
 
 CREATE OR REPLACE FUNCTION revoke_application_verified_email_on_b3_link_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	IF OLD.status = 'active' AND NEW.status <> 'active' THEN
+	-- Reassigning an active link's owner, application or Base44 account revokes like suspension,
+	-- so reverting the reassignment can never revive the earlier consent.
+	IF OLD.status = 'active' AND (NEW.status <> 'active' OR
+		NEW.identity_subject_id IS DISTINCT FROM OLD.identity_subject_id OR
+		NEW.application_id IS DISTINCT FROM OLD.application_id OR
+		NEW.external_account_id IS DISTINCT FROM OLD.external_account_id) THEN
 		UPDATE application_verified_email_bindings
 		SET status = 'REVOKED', revoked_at = NOW(), revocation_reason = 'b3_link_revoked', updated_at = NOW()
 		WHERE account_link_id = NEW.id AND status = 'ACTIVE';
@@ -239,5 +244,5 @@ $$;
 
 DROP TRIGGER IF EXISTS application_verified_email_b3_link_revoke ON application_account_links;
 CREATE TRIGGER application_verified_email_b3_link_revoke
-	AFTER UPDATE OF status ON application_account_links
+	AFTER UPDATE OF status, identity_subject_id, application_id, external_account_id ON application_account_links
 	FOR EACH ROW EXECUTE FUNCTION revoke_application_verified_email_on_b3_link_update();

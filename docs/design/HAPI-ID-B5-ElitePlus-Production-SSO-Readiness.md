@@ -465,9 +465,19 @@ Signed Base44 attestation acquisition/verification, the enrollment flow that wri
 proofs, and the explicit browser consent UI are B5.2B scope. Neither production alias flag,
 production grant, live record nor deployment is activated by this verification.
 
-Final local validation: **222 passed, 0 failed, 0 skipped** across 27 suites; TypeScript
-build passes. The alias repository suite has **39 passed** (the original four plus
-35 additional database security cases). The additional OIDC suspension database
+Final local validation: **230 passed, 0 failed, 0 skipped** across 28 test files; TypeScript
+build passes. The alias repository suite has **50 passed** (the original four plus
+46 additional database security cases). The additional OIDC suspension database
 regression uses its dedicated test URL pointed at the same disposable localhost
-database, never a configured production database. B3 and B4B regressions pass;
+database, never a configured production database. The E1 tenant-isolation suite runs in a
+separate disposable container under the name its harness pins. B3 and B4B regressions pass;
 the protected B4B controller/ledger and production release ref are unchanged.
+
+**B3 link reassignment (re-verification):** the B3 revocation trigger previously fired only on
+`status` changes, so an in-place change of an active link's owner, application or Base44 account
+left the alias `ACTIVE` (live lookup failed closed, but reverting the change revived the earlier
+consent and the stale row blocked the new owner). The trigger now also fires on those columns and
+revokes terminally with `B3_LINK_REVOKED`. New synthetic cases cover reassignment-and-revert,
+the `application_verified_email_account_active_idx` collision index with the guard trigger
+bypassed, and live-lookup fail-closed after post-activation tenant/application/client/subject
+or OTP drift.
