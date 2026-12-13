@@ -1,3 +1,40 @@
+-- Binds each consumed PRODUCTION_ALIAS OTP to the exact authenticated HAPI session that consumed it.
+CREATE TABLE IF NOT EXISTS production_alias_otp_session_proofs (
+	verification_id UUID PRIMARY KEY REFERENCES verification_challenges(id) ON DELETE RESTRICT,
+	consumed_session_id UUID NOT NULL REFERENCES hapi_sessions(id) ON DELETE RESTRICT,
+	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
+	client_id TEXT NOT NULL REFERENCES oidc_clients(client_id),
+	consumed_at TIMESTAMPTZ NOT NULL,
+	created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION guard_production_alias_otp_session_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP <> 'INSERT' THEN
+		RAISE EXCEPTION 'production alias OTP session proofs are immutable';
+	END IF;
+	IF NOT EXISTS (
+		SELECT 1 FROM verification_challenges v
+		JOIN hapi_sessions h ON h.id = NEW.consumed_session_id
+		WHERE v.id = NEW.verification_id AND v.channel = 'EMAIL' AND v.purpose = 'PRODUCTION_ALIAS'
+			AND v.status = 'CONSUMED' AND v.consumed_at = NEW.consumed_at AND v.consumed_at <= v.expires_at
+			AND NEW.consumed_at <= NOW() AND NEW.consumed_at >= NOW() - INTERVAL '10 minutes'
+			AND h.identity_subject_id = NEW.identity_subject_id AND h.client_id = NEW.client_id
+			AND h.authentication_method = 'HAPI_EMAIL' AND h.status = 'active'
+			AND h.idle_expires_at > NOW() AND h.absolute_expires_at > NOW()
+			AND h.authenticated_at <= NEW.consumed_at
+	) THEN
+		RAISE EXCEPTION 'production alias OTP must be consumed by an active authenticated HAPI session';
+	END IF;
+	RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS production_alias_otp_session_proof_guard ON production_alias_otp_session_proofs;
+CREATE TRIGGER production_alias_otp_session_proof_guard
+	BEFORE INSERT OR UPDATE OR DELETE ON production_alias_otp_session_proofs
+	FOR EACH ROW EXECUTE FUNCTION guard_production_alias_otp_session_proof();
+
 CREATE TABLE IF NOT EXISTS application_verified_email_bindings (
 	id UUID PRIMARY KEY,
 	identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
@@ -120,6 +157,15 @@ BEGIN
 			NEW.base44_attested_at > NOW() OR NEW.base44_attestation_valid_until <= NOW() OR
 			NEW.base44_email_verified IS NOT TRUE THEN
 			RAISE EXCEPTION 'production alias requires the exact active B3 account link';
+		END IF;
+		IF NOT EXISTS (
+			SELECT 1 FROM production_alias_otp_session_proofs p
+			WHERE p.verification_id = NEW.hapi_verification_id
+				AND p.consumed_session_id = NEW.consented_session_id
+				AND p.identity_subject_id = NEW.identity_subject_id
+				AND p.client_id = NEW.client_id AND p.consumed_at = NEW.hapi_verified_at
+		) THEN
+			RAISE EXCEPTION 'production alias consent session must be the session that consumed the OTP';
 		END IF;
 		RETURN NEW;
 	END IF;

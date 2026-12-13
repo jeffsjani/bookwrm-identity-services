@@ -19,6 +19,9 @@ export class PostgresProductionAliasRepository implements ProductionAliasReposit
 			JOIN application_account_links l ON l.id = b.account_link_id
 			JOIN identity_subjects s ON s.id = b.identity_subject_id
 			JOIN verification_challenges v ON v.id = b.hapi_verification_id
+			JOIN production_alias_otp_session_proofs p ON p.verification_id = b.hapi_verification_id
+				AND p.consumed_session_id = b.consented_session_id AND p.identity_subject_id = b.identity_subject_id
+				AND p.client_id = b.client_id AND p.consumed_at = b.hapi_verified_at
 			JOIN oidc_clients c ON c.client_id = b.client_id AND c.application_id = b.application_id
 			JOIN applications a ON a.id = b.application_id AND a.tenant_id = b.tenant_id
 			JOIN tenants t ON t.id = b.tenant_id

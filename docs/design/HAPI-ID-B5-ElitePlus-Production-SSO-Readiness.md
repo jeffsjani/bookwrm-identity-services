@@ -451,19 +451,23 @@ Real OIDC authorization, token and UserInfo endpoints reject aliases revoked dir
 or through the underlying PostgreSQL B3 link without disclosing the primary HAPI email.
 Claims/grant/pilot removal and repository failure also fail closed in endpoint tests.
 
-**Certification boundary:** these tests do not certify enrollment. The shared production
-email schema still intentionally rejects `PRODUCTION_ALIAS`; that purpose is enabled
-only in the disposable synthetic schema, with a separate test preserving the production
-constraint boundary. The schema does not record which authenticated session consumed
-the OTP, so it cannot distinguish two sessions of the same subject/client. Signed
-Base44 attestation acquisition/verification and explicit browser consent remain deferred.
-Full email/session security certification and advancement to B5.2B therefore remain
-**BLOCKED**, even when all implemented foundation controls pass. Neither production
-alias flag, production grant, live record nor deployment is activated by this verification.
+**OTP/consent session binding:** an additive, immutable `production_alias_otp_session_proofs`
+table records which authenticated HAPI session consumed each `PRODUCTION_ALIAS` OTP. Its guard
+accepts only a consumed, unexpired, recent `PRODUCTION_ALIAS` challenge and an active, unexpired
+`HAPI_EMAIL` session of the same subject and client. Activation requires that proof to name the
+exact consenting session, subject, client and consumption time, so a sibling session of the same
+subject cannot silently supply consent. Live lookup re-checks the same proof.
 
-Final local validation: **220 passed, 0 failed, 0 skipped** across 27 suites; TypeScript
-build passes. The alias repository suite has **37 passed** (the original four plus
-33 additional database security cases). The additional OIDC suspension database
+**Certification boundary:** the shared production email schema still intentionally rejects
+`PRODUCTION_ALIAS`, so no production alias can be created (fail-closed); that purpose is enabled
+only in the disposable synthetic schema, with a separate test preserving the production boundary.
+Signed Base44 attestation acquisition/verification, the enrollment flow that writes OTP session
+proofs, and the explicit browser consent UI are B5.2B scope. Neither production alias flag,
+production grant, live record nor deployment is activated by this verification.
+
+Final local validation: **222 passed, 0 failed, 0 skipped** across 27 suites; TypeScript
+build passes. The alias repository suite has **39 passed** (the original four plus
+35 additional database security cases). The additional OIDC suspension database
 regression uses its dedicated test URL pointed at the same disposable localhost
 database, never a configured production database. B3 and B4B regressions pass;
-the protected B4B controller/ledger hashes and production release ref are unchanged.
+the protected B4B controller/ledger and production release ref are unchanged.

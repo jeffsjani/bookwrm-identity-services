@@ -117,7 +117,7 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 
 	async function insertAlias(fixture: Fixture, email: string, expiresAt = new Date(Date.now() + 60_000),
 		options: { beforeInsert?: () => Promise<void>; attestedAt?: Date; validUntil?: Date;
-			attestationId?: string; client?: pg.PoolClient } = {}): Promise<string> {
+			attestationId?: string; client?: pg.PoolClient; proofSessionId?: string | null } = {}): Promise<string> {
 		const client = options.client ?? isolatedPool;
 		const bindingId = randomUUID();
 		const attestedAt = options.attestedAt ?? new Date(Date.now() - 10_000);
@@ -129,6 +129,12 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 			VALUES ($1, $2, $3, 'EMAIL', 'PRODUCTION_ALIAS', 'CONSUMED', lower($4), $5,
 			$1::uuid::text, $1::uuid::text, NOW() + INTERVAL '5 minutes', 0, 5, 1, $5, $5, $5, $5)`,
 		[fixture.verificationId, tenantId, applicationId, email, attestedAt]);
+		if (options.proofSessionId !== null) {
+			await client.query(`INSERT INTO production_alias_otp_session_proofs
+				(verification_id, consumed_session_id, identity_subject_id, client_id, consumed_at, created_at)
+				VALUES ($1, $2, $3, 'eliteplus-web', $4, NOW())`,
+			[fixture.verificationId, options.proofSessionId ?? fixture.sessionId, fixture.identitySubjectId, attestedAt]);
+		}
 		await options.beforeInsert?.();
 		await client.query(`INSERT INTO application_verified_email_bindings (
 			id, identity_subject_id, hapi_subject, tenant_id, application_id, client_id, account_link_id,
@@ -281,8 +287,8 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 
 	it("rejects expired and future attestation provenance", async () => {
 		for (const options of [
-			{ validUntil: new Date(Date.now() - 1000) },
-			{ attestedAt: new Date(Date.now() + 30_000) }
+			{ validUntil: new Date(Date.now() - 1000), proofSessionId: null },
+			{ attestedAt: new Date(Date.now() + 30_000), proofSessionId: null }
 		]) {
 			await expect(insertAlias(await createFixture(), `${randomUUID()}@synthetic.test`, undefined, options))
 				.rejects.toThrow("exact active B3 account link");
@@ -322,6 +328,93 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 			oidcSubject: fixture.oidcSubject, identitySubjectId: fixture.identitySubjectId,
 			tenantId, applicationId, clientId: "eliteplus-web"
 		})).resolves.toBeUndefined();
+	});
+
+	async function createSession(identitySubjectId: string, clientId: string | null = "eliteplus-web",
+		status = "active"): Promise<string> {
+		const sessionId = randomUUID();
+		await isolatedPool.query(`INSERT INTO hapi_sessions
+			(id, identity_subject_id, client_id, authentication_method, status, authenticated_at,
+			token_hash, csrf_token_hash, idle_expires_at, absolute_expires_at, last_seen_at, revoked_at, created_at, updated_at)
+			VALUES ($1, $2, $3, 'HAPI_EMAIL', $4, NOW() - INTERVAL '20 seconds', $1::uuid::text, $1::uuid::text,
+			NOW() + INTERVAL '5 minutes', NOW() + INTERVAL '10 minutes', NOW(),
+			CASE WHEN $4 = 'revoked' THEN NOW() END, NOW(), NOW())`,
+		[sessionId, identitySubjectId, clientId, status]);
+		return sessionId;
+	}
+
+	it("binds consent to the exact authenticated session that consumed the OTP", async () => {
+		const accepted = await createFixture();
+		await insertAlias(accepted, "session-bound@synthetic.test");
+		const proof = await isolatedPool.query("SELECT consumed_session_id FROM production_alias_otp_session_proofs WHERE verification_id=$1",
+			[accepted.verificationId]);
+		expect(proof.rows).toEqual([{ consumed_session_id: accepted.sessionId }]);
+
+		const missing = await createFixture();
+		await expect(insertAlias(missing, "no-session-proof@synthetic.test", undefined, { proofSessionId: null }))
+			.rejects.toThrow("consent session must be the session that consumed the OTP");
+
+		const sibling = await createFixture();
+		const otherSession = await createSession(sibling.identitySubjectId);
+		await expect(insertAlias(sibling, "sibling-session@synthetic.test", undefined, { proofSessionId: otherSession }))
+			.rejects.toThrow("consent session must be the session that consumed the OTP");
+		const bindings = await isolatedPool.query(`SELECT count(*)::int AS count FROM application_verified_email_bindings
+			WHERE account_link_id = ANY($1::uuid[])`, [[missing.accountLinkId, sibling.accountLinkId]]);
+		expect(bindings.rows).toEqual([{ count: 0 }]);
+	});
+
+	it("records OTP session proofs only for active same-subject, same-client sessions and keeps them immutable", async () => {
+		const attacker = await createFixture();
+		const wrongClient = await createFixture();
+		const nullClient = await createFixture();
+		const revoked = await createFixture();
+		const proofSessions: Array<[Fixture, string]> = [
+			[attacker, (await createFixture()).sessionId],
+			[wrongClient, await createSession(wrongClient.identitySubjectId, "another-client")],
+			[nullClient, await createSession(nullClient.identitySubjectId, null)],
+			[revoked, await createSession(revoked.identitySubjectId, "eliteplus-web", "revoked")]
+		];
+		for (const [fixture, proofSessionId] of proofSessions) {
+			await expect(insertAlias(fixture, `${randomUUID()}@synthetic.test`, undefined, { proofSessionId }))
+				.rejects.toThrow("must be consumed by an active authenticated HAPI session");
+		}
+
+		const proofFailures: Array<[string, string]> = [
+			["wrong purpose", "UPDATE verification_challenges SET purpose='RECOVERY' WHERE id=$1"],
+			["unconsumed", "UPDATE verification_challenges SET status='VERIFIED', consumed_at=NULL WHERE id=$1"],
+			["stale consumption", "UPDATE verification_challenges SET consumed_at=NOW()-INTERVAL '11 minutes' WHERE id=$1"]
+		];
+		for (const [, sql] of proofFailures) {
+			const fixture = await createFixture();
+			const client = await isolatedPool.connect();
+			try {
+				await client.query("BEGIN");
+				await client.query(`INSERT INTO verification_challenges
+					(id, tenant_id, application_id, channel, purpose, status, destination_normalized, consumed_at,
+					destination_hash, code_hash, expires_at, attempt_count, max_attempts, send_count,
+					last_sent_at, verified_at, created_at, updated_at)
+					VALUES ($1, $2, $3, 'EMAIL', 'PRODUCTION_ALIAS', 'CONSUMED', 'proof@synthetic.test', NOW(),
+					$1::uuid::text, $1::uuid::text, NOW() + INTERVAL '5 minutes', 0, 5, 1, NOW(), NOW(), NOW(), NOW())`,
+				[fixture.verificationId, tenantId, applicationId]);
+				await client.query(sql, [fixture.verificationId]);
+				await expect(client.query(`INSERT INTO production_alias_otp_session_proofs
+					(verification_id, consumed_session_id, identity_subject_id, client_id, consumed_at, created_at)
+					SELECT id, $2, $3, 'eliteplus-web', COALESCE(consumed_at, NOW()), NOW() FROM verification_challenges WHERE id=$1`,
+				[fixture.verificationId, fixture.sessionId, fixture.identitySubjectId]))
+					.rejects.toThrow("must be consumed by an active authenticated HAPI session");
+			} finally {
+				await client.query("ROLLBACK");
+				client.release();
+			}
+		}
+
+		const fixture = await createFixture();
+		await insertAlias(fixture, "immutable-proof@synthetic.test");
+		const otherSession = await createSession(fixture.identitySubjectId);
+		await expect(isolatedPool.query("UPDATE production_alias_otp_session_proofs SET consumed_session_id=$2 WHERE verification_id=$1",
+			[fixture.verificationId, otherSession])).rejects.toThrow("OTP session proofs are immutable");
+		await expect(isolatedPool.query("DELETE FROM production_alias_otp_session_proofs WHERE verification_id=$1",
+			[fixture.verificationId])).rejects.toThrow("OTP session proofs are immutable");
 	});
 
 	it("isolates live lookup by subject, identity, tenant, application and client", async () => {
