@@ -1,8 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import pg from "pg";
+import Fastify from "fastify";
+import formbody from "@fastify/formbody";
 import { PostgresProductionAliasRepository } from "../src/identity/verifiedAlias/PostgresProductionAliasRepository.js";
+import { ProductionAliasClaimResolver } from "../src/identity/verifiedAlias/ProductionAliasClaimResolver.js";
+import { PostgresApplicationRepository } from "../src/identity/PostgresApplicationRepository.js";
+import { PostgresOIDCClientRepository } from "../src/identity/PostgresOIDCClientRepository.js";
+import { PostgresTenantRepository } from "../src/identity/PostgresTenantRepository.js";
+import { identityRegistry } from "../src/identity/IdentityRegistry.js";
+import { OIDCService } from "../src/oidc/OIDCService.js";
+import { ensureOidcTestEnvironment, pkceChallengeFromVerifier } from "./oidcTestHarness.js";
 
 const testDatabaseUrl = process.env.HAPI_PRODUCTION_ALIAS_TEST_DATABASE_URL;
 if (testDatabaseUrl && testDatabaseUrl === process.env.DATABASE_URL) {
@@ -11,6 +20,13 @@ if (testDatabaseUrl && testDatabaseUrl === process.env.DATABASE_URL) {
 const testDatabaseName = testDatabaseUrl ? new URL(testDatabaseUrl).pathname.replace(/^\//, "") : "";
 if (testDatabaseUrl && !/(^|[-_])test($|[-_])/i.test(testDatabaseName)) {
 	throw new Error("HAPI_PRODUCTION_ALIAS_TEST_DATABASE_URL must point to a database with 'test' in its name");
+}
+if (testDatabaseUrl) {
+	const url = new URL(testDatabaseUrl);
+	if (url.protocol !== "postgresql:" || url.hostname !== "127.0.0.1" ||
+		!/^b52a_test_[0-9a-f]{32}$/.test(testDatabaseName) || !url.port || url.search) {
+		throw new Error("Production alias tests require a disposable b52a localhost PostgreSQL database");
+	}
 }
 const isolatedDatabaseAvailable = Boolean(testDatabaseUrl);
 const postgresDescribe = isolatedDatabaseAvailable ? describe : describe.skip;
@@ -32,6 +48,8 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 	let repository: PostgresProductionAliasRepository;
 	let tenantId: string;
 	let applicationId: string;
+	let otherTenantId: string;
+	let otherApplicationId: string;
 
 	beforeAll(async () => {
 		if (!testDatabaseUrl) throw new Error("PostgreSQL test URL is unavailable");
@@ -39,41 +57,32 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 		schemaName = `b5a_${randomUUID().replace(/-/g, "")}`;
 		await adminPool.query(`CREATE SCHEMA ${schemaName}`);
 		isolatedPool = new Pool({ connectionString: testDatabaseUrl, options: `-c search_path=${schemaName}` });
-		await isolatedPool.query(`
-			CREATE TABLE identity_subjects (
-				id UUID PRIMARY KEY, oidc_subject UUID NOT NULL UNIQUE, primary_provider TEXT NOT NULL,
-				email_verified BOOLEAN NOT NULL, status TEXT NOT NULL
-			);
-			CREATE TABLE tenants (id UUID PRIMARY KEY, status TEXT NOT NULL);
-			CREATE TABLE applications (id UUID PRIMARY KEY, tenant_id UUID NOT NULL REFERENCES tenants(id), status TEXT NOT NULL);
-			CREATE TABLE oidc_clients (
-				client_id TEXT PRIMARY KEY, application_id UUID NOT NULL REFERENCES applications(id), status TEXT NOT NULL
-			);
-			CREATE TABLE application_account_links (
-				id UUID PRIMARY KEY, identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
-				application_id UUID NOT NULL REFERENCES applications(id), external_account_id TEXT NOT NULL,
-				status TEXT NOT NULL, UNIQUE(application_id, external_account_id), UNIQUE(identity_subject_id, application_id)
-			);
-			CREATE TABLE verification_challenges (
-				id UUID PRIMARY KEY, tenant_id UUID NOT NULL, application_id UUID NOT NULL,
-				channel TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL,
-				destination_normalized TEXT NOT NULL, consumed_at TIMESTAMPTZ NOT NULL
-			);
-			CREATE TABLE hapi_sessions (
-				id UUID PRIMARY KEY, identity_subject_id UUID NOT NULL REFERENCES identity_subjects(id),
-				client_id TEXT NOT NULL, authentication_method TEXT NOT NULL, status TEXT NOT NULL,
-				authenticated_at TIMESTAMPTZ NOT NULL
-			);
-		`);
+		await isolatedPool.query(readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8"));
+		await isolatedPool.query(readFileSync(new URL("../src/identity/schema-sessions.sql", import.meta.url), "utf8"));
+		await isolatedPool.query(readFileSync(new URL("../src/email/schema.sql", import.meta.url), "utf8"));
+		// Enrollment is deferred: enable its purpose only in this disposable synthetic schema.
+		await isolatedPool.query(`ALTER TABLE verification_challenges DROP CONSTRAINT verification_challenges_purpose_check;
+			ALTER TABLE verification_challenges ADD CONSTRAINT verification_challenges_purpose_check
+			CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION', 'SANDBOX_ALIAS', 'PRODUCTION_ALIAS'))`);
 		await isolatedPool.query(readFileSync(new URL("../src/identity/verifiedAlias/schema.sql", import.meta.url), "utf8"));
 		repository = new PostgresProductionAliasRepository(isolatedPool);
 		tenantId = randomUUID();
 		applicationId = randomUUID();
-		await isolatedPool.query("INSERT INTO tenants (id, status) VALUES ($1, 'active')", [tenantId]);
-		await isolatedPool.query("INSERT INTO applications (id, tenant_id, status) VALUES ($1, $2, 'active')",
+		await isolatedPool.query("INSERT INTO tenants (id, name, slug, status, created_at, updated_at) VALUES ($1, 'Synthetic', $1::uuid::text, 'active', NOW(), NOW())", [tenantId]);
+		await isolatedPool.query(`INSERT INTO applications (id, tenant_id, name, slug, application_key, status, created_at, updated_at)
+			VALUES ($1, $2, 'Synthetic', $1::uuid::text, $1::uuid::text, 'active', NOW(), NOW())`,
 			[applicationId, tenantId]);
-		await isolatedPool.query("INSERT INTO oidc_clients (client_id, application_id, status) VALUES ('eliteplus-web', $1, 'active')",
+		await isolatedPool.query(`INSERT INTO oidc_clients (id, client_id, application_id, client_secret,
+			redirect_uris, scopes, grant_types, response_types, token_endpoint_auth_method, status, created_at, updated_at)
+			VALUES (gen_random_uuid(), 'eliteplus-web', $1, 'synthetic-only', ARRAY['https://synthetic.test/callback'],
+			ARRAY['openid','email'], ARRAY['authorization_code'], ARRAY['code'], 'client_secret_basic', 'active', NOW(), NOW())`,
 			[applicationId]);
+		otherTenantId = randomUUID();
+		otherApplicationId = randomUUID();
+		await isolatedPool.query("INSERT INTO tenants (id, name, slug, status, created_at, updated_at) VALUES ($1, 'Other synthetic', $1::uuid::text, 'active', NOW(), NOW())", [otherTenantId]);
+		await isolatedPool.query(`INSERT INTO applications (id, tenant_id, name, slug, application_key, status, created_at, updated_at)
+			VALUES ($1, $2, 'Other synthetic', $1::uuid::text, $1::uuid::text, 'active', NOW(), NOW())`,
+			[otherApplicationId, otherTenantId]);
 	});
 
 	afterAll(async () => {
@@ -90,38 +99,48 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 			externalAccountId: `base44-${randomUUID()}`, verificationId: randomUUID(), sessionId: randomUUID()
 		};
 		await isolatedPool.query(`INSERT INTO identity_subjects
-			(id, oidc_subject, primary_provider, email_verified, status)
-			VALUES ($1, $2, 'HAPI_EMAIL', TRUE, 'ACTIVE')`, [fixture.identitySubjectId, fixture.oidcSubject]);
+			(id, oidc_subject, primary_provider, primary_provider_subject, email, email_verified, status, created_at, updated_at)
+			VALUES ($1, $2, 'HAPI_EMAIL', $3, $3, TRUE, 'ACTIVE', NOW(), NOW())`,
+		[fixture.identitySubjectId, fixture.oidcSubject, `${fixture.identitySubjectId}@synthetic.test`]);
 		await isolatedPool.query(`INSERT INTO application_account_links
-			(id, identity_subject_id, application_id, external_account_id, status)
-			VALUES ($1, $2, $3, $4, 'active')`,
+			(id, identity_subject_id, application_id, external_account_id, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 'active', NOW(), NOW())`,
 		[fixture.accountLinkId, fixture.identitySubjectId, applicationId, fixture.externalAccountId]);
 		await isolatedPool.query(`INSERT INTO hapi_sessions
-			(id, identity_subject_id, client_id, authentication_method, status, authenticated_at)
-			VALUES ($1, $2, 'eliteplus-web', 'HAPI_EMAIL', 'active', NOW() - INTERVAL '20 seconds')`,
+			(id, identity_subject_id, client_id, authentication_method, status, authenticated_at,
+			token_hash, csrf_token_hash, idle_expires_at, absolute_expires_at, last_seen_at, created_at, updated_at)
+			VALUES ($1, $2, 'eliteplus-web', 'HAPI_EMAIL', 'active', NOW() - INTERVAL '20 seconds',
+			$1::uuid::text, $1::uuid::text, NOW() + INTERVAL '5 minutes', NOW() + INTERVAL '10 minutes', NOW(), NOW(), NOW())`,
 		[fixture.sessionId, fixture.identitySubjectId]);
 		return fixture;
 	}
 
-	async function insertAlias(fixture: Fixture, email: string, expiresAt = new Date(Date.now() + 60_000)): Promise<string> {
+	async function insertAlias(fixture: Fixture, email: string, expiresAt = new Date(Date.now() + 60_000),
+		options: { beforeInsert?: () => Promise<void>; attestedAt?: Date; validUntil?: Date;
+			attestationId?: string; client?: pg.PoolClient } = {}): Promise<string> {
+		const client = options.client ?? isolatedPool;
 		const bindingId = randomUUID();
-		const attestedAt = new Date(Date.now() - 10_000);
-		const attestationValidUntil = new Date(Date.now() + 60_000);
-		await isolatedPool.query(`INSERT INTO verification_challenges
-			(id, tenant_id, application_id, channel, purpose, status, destination_normalized, consumed_at)
-			VALUES ($1, $2, $3, 'EMAIL', 'PRODUCTION_ALIAS', 'CONSUMED', lower($4), $5)`,
+		const attestedAt = options.attestedAt ?? new Date(Date.now() - 10_000);
+		const attestationValidUntil = options.validUntil ?? new Date(Date.now() + 60_000);
+		await client.query(`INSERT INTO verification_challenges
+			(id, tenant_id, application_id, channel, purpose, status, destination_normalized, consumed_at,
+			destination_hash, code_hash, expires_at, attempt_count, max_attempts, send_count,
+			last_sent_at, verified_at, created_at, updated_at)
+			VALUES ($1, $2, $3, 'EMAIL', 'PRODUCTION_ALIAS', 'CONSUMED', lower($4), $5,
+			$1::uuid::text, $1::uuid::text, NOW() + INTERVAL '5 minutes', 0, 5, 1, $5, $5, $5, $5)`,
 		[fixture.verificationId, tenantId, applicationId, email, attestedAt]);
-		await isolatedPool.query(`INSERT INTO application_verified_email_bindings (
+		await options.beforeInsert?.();
+		await client.query(`INSERT INTO application_verified_email_bindings (
 			id, identity_subject_id, hapi_subject, tenant_id, application_id, client_id, account_link_id,
 			external_account_id, base44_email, base44_email_verified, verified_email, base44_attestation_id, base44_attested_at,
 			base44_attestation_valid_until, hapi_verification_id, hapi_verified_at, consented_session_id,
 			consent_version, consented_at, expires_at, status, created_at, updated_at
 		) VALUES (
-			$1,$2,$3,$4,$5,'eliteplus-web',$6,$7,$8,TRUE,$8,$9,$10,$11,$12,$10,$13,
+			$1,$2,$3,$4,$5,'eliteplus-web',$6,$7,$8,TRUE,lower($8),$9,$10,$11,$12,$10,$13,
 			'v1',$10,$14,'ACTIVE',$10,$10
 		)`, [
 			bindingId, fixture.identitySubjectId, fixture.oidcSubject, tenantId, applicationId,
-			fixture.accountLinkId, fixture.externalAccountId, email, `attestation-${randomUUID()}`,
+			fixture.accountLinkId, fixture.externalAccountId, email, options.attestationId ?? `attestation-${randomUUID()}`,
 			attestedAt, attestationValidUntil, fixture.verificationId, fixture.sessionId, expiresAt
 		]);
 		return bindingId;
@@ -161,8 +180,10 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 	it("enforces case-insensitive email and account collision uniqueness", async () => {
 		const first = await createFixture();
 		const second = await createFixture();
-		await insertAlias(first, "member@synthetic.test");
-		await expect(insertAlias(second, "MEMBER@SYNTHETIC.TEST")).rejects.toMatchObject({ code: "23505" });
+		await insertAlias(first, "collision@synthetic.test");
+		await expect(insertAlias(second, "COLLISION@SYNTHETIC.TEST")).rejects.toMatchObject({
+			code: "23505", constraint: "application_verified_email_collision_active_idx"
+		});
 	});
 
 	it("rejects mutation of a bound subject or email and refuses an alias without its exact B3 account", async () => {
@@ -185,5 +206,229 @@ postgresDescribe("production alias PostgreSQL constraints", () => {
 			consent_version, consented_at, expires_at, 'ACTIVE', created_at, updated_at
 			FROM application_verified_email_bindings WHERE id=$1`, [bindingId]))
 			.rejects.toThrow("exact active B3 account link");
+	});
+
+	const invalidEvidence = [
+		["revoked B3 link", "UPDATE application_account_links SET status='suspended' WHERE id=$1", "link"],
+		["wrong B3 account", "UPDATE application_account_links SET external_account_id='wrong-account' WHERE id=$1", "link"],
+		["wrong B3 application", "UPDATE application_account_links SET application_id=$2 WHERE id=$1", "link"],
+		["wrong application tenant", "UPDATE applications SET tenant_id=$2 WHERE id=$1", "application"],
+		["wrong client application", "UPDATE oidc_clients SET application_id=$2 WHERE client_id=$1", "client"],
+		["suspended application", "UPDATE applications SET status='suspended' WHERE id=$1", "application"],
+		["suspended tenant", "UPDATE tenants SET status='suspended' WHERE id=$1", "tenant"],
+		["suspended client", "UPDATE oidc_clients SET status='suspended' WHERE client_id=$1", "client"],
+		["NULL session client", "UPDATE hapi_sessions SET client_id=NULL WHERE id=$1", "session"],
+		["wrong session client", "UPDATE hapi_sessions SET client_id='another-client' WHERE id=$1", "session"],
+		["another subject's session", "UPDATE hapi_sessions SET identity_subject_id=$2 WHERE id=$1", "session"],
+		["wrong session method", "UPDATE hapi_sessions SET authentication_method='GOOGLE' WHERE id=$1", "session"],
+		["revoked session", "UPDATE hapi_sessions SET status='revoked', revoked_at=NOW() WHERE id=$1", "session"],
+		["expired idle session", "UPDATE hapi_sessions SET idle_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1", "session"],
+		["expired absolute session", "UPDATE hapi_sessions SET idle_expires_at=NOW()-INTERVAL '2 seconds', absolute_expires_at=NOW()-INTERVAL '1 second' WHERE id=$1", "session"],
+		["stale authentication", "UPDATE hapi_sessions SET authenticated_at=NOW()-INTERVAL '11 minutes' WHERE id=$1", "session"],
+		["authentication after consent", "UPDATE hapi_sessions SET authenticated_at=NOW() WHERE id=$1", "session"],
+		["NULL OTP application", "UPDATE verification_challenges SET application_id=NULL WHERE id=$1", "verification"],
+		["wrong OTP application", "UPDATE verification_challenges SET application_id=$2 WHERE id=$1", "verification"],
+		["wrong OTP tenant", "UPDATE verification_challenges SET tenant_id=$2 WHERE id=$1", "verification"],
+		["wrong OTP purpose", "UPDATE verification_challenges SET purpose='RECOVERY' WHERE id=$1", "verification"],
+		["wrong OTP email", "UPDATE verification_challenges SET destination_normalized='other@synthetic.test' WHERE id=$1", "verification"],
+		["unconsumed OTP", "UPDATE verification_challenges SET status='VERIFIED', consumed_at=NULL WHERE id=$1", "verification"],
+		["wrong OTP consumed timestamp", "UPDATE verification_challenges SET consumed_at=NOW() WHERE id=$1", "verification"],
+		["OTP consumed after expiry", "UPDATE verification_challenges SET expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1", "verification"]
+	] as const;
+
+	it.each(invalidEvidence)("rejects %s without a binding or activation audit", async (_name, sql, target) => {
+		const fixture = await createFixture();
+		const otherSubject = await createFixture();
+		const client = await isolatedPool.connect();
+		try {
+			await client.query("BEGIN");
+			const before = await client.query("SELECT count(*) FROM application_verified_email_audit");
+			const targetId = {
+				link: fixture.accountLinkId, application: applicationId, client: "eliteplus-web",
+				tenant: tenantId, session: fixture.sessionId, verification: fixture.verificationId
+			}[target];
+			const value = _name === "another subject's session" ? otherSubject.identitySubjectId :
+				_name.includes("tenant") ? otherTenantId : otherApplicationId;
+			await client.query("SAVEPOINT rejected_activation");
+			await expect(insertAlias(fixture, `${randomUUID()}@synthetic.test`, undefined, {
+				client,
+				beforeInsert: async () => {
+					await client.query(sql, sql.includes("$2") ? [targetId, value] : [targetId]);
+				}
+			})).rejects.toThrow("exact active B3 account link");
+			await client.query("ROLLBACK TO SAVEPOINT rejected_activation");
+			const bindings = await client.query("SELECT id FROM application_verified_email_bindings WHERE account_link_id=$1",
+				[fixture.accountLinkId]);
+			expect(bindings.rows).toEqual([]);
+			const after = await client.query("SELECT count(*) FROM application_verified_email_audit");
+			expect(after.rows).toEqual(before.rows);
+		} finally {
+			await client.query("ROLLBACK");
+			client.release();
+		}
+	});
+
+	it("rejects a wrong immutable subject and identity attempting to claim the B3 account", async () => {
+		const fixture = await createFixture();
+		fixture.oidcSubject = randomUUID();
+		await expect(insertAlias(fixture, "wrong-subject@synthetic.test")).rejects.toThrow("exact active B3 account link");
+		const victim = await createFixture();
+		const attacker = await createFixture();
+		attacker.accountLinkId = victim.accountLinkId;
+		attacker.externalAccountId = victim.externalAccountId;
+		await expect(insertAlias(attacker, "wrong-identity@synthetic.test")).rejects.toThrow("exact active B3 account link");
+	});
+
+	it("rejects expired and future attestation provenance", async () => {
+		for (const options of [
+			{ validUntil: new Date(Date.now() - 1000) },
+			{ attestedAt: new Date(Date.now() + 30_000) }
+		]) {
+			await expect(insertAlias(await createFixture(), `${randomUUID()}@synthetic.test`, undefined, options))
+				.rejects.toThrow("exact active B3 account link");
+		}
+	});
+
+	it("rejects duplicate active subject/account bindings and reused provenance", async () => {
+		const fixture = await createFixture();
+		const attestationId = `attestation-${randomUUID()}`;
+		await insertAlias(fixture, "duplicate-first@synthetic.test", undefined, { attestationId });
+		await expect(insertAlias({ ...fixture, verificationId: randomUUID() }, "duplicate-second@synthetic.test"))
+			.rejects.toMatchObject({ code: "23505", constraint: "application_verified_email_subject_active_idx" });
+		await expect(insertAlias(await createFixture(), "reused-attestation@synthetic.test", undefined, { attestationId }))
+			.rejects.toMatchObject({ code: "23505", constraint: "application_verified_email_bindings_base44_attestation_id_key" });
+		await expect(isolatedPool.query(`INSERT INTO application_verified_email_bindings
+			SELECT gen_random_uuid(), identity_subject_id, hapi_subject, tenant_id, application_id, client_id,
+			account_link_id, external_account_id, base44_email, base44_email_verified, verified_email,
+			'new-attestation', base44_attested_at, base44_attestation_valid_until, hapi_verification_id,
+			hapi_verified_at, consented_session_id, consent_version, consented_at, expires_at, status,
+			revoked_at, revocation_reason, created_at, updated_at
+			FROM application_verified_email_bindings WHERE account_link_id=$1`, [fixture.accountLinkId]))
+			.rejects.toMatchObject({ code: "23505", constraint: "application_verified_email_bindings_hapi_verification_id_key" });
+	});
+
+	it("keeps direct and B3 revocation terminal and audits only transitions", async () => {
+		const fixture = await createFixture();
+		const id = await insertAlias(fixture, "terminal@synthetic.test");
+		await isolatedPool.query("UPDATE application_verified_email_bindings SET status='REVOKED' WHERE id=$1", [id]);
+		await expect(isolatedPool.query("UPDATE application_verified_email_bindings SET status='ACTIVE' WHERE id=$1", [id]))
+			.rejects.toThrow("revocation is terminal");
+		await isolatedPool.query("UPDATE application_verified_email_bindings SET status='REVOKED' WHERE id=$1", [id]);
+		await isolatedPool.query("UPDATE application_account_links SET status='suspended' WHERE id=$1", [fixture.accountLinkId]);
+		await isolatedPool.query("UPDATE application_account_links SET status='active' WHERE id=$1", [fixture.accountLinkId]);
+		const audit = await isolatedPool.query("SELECT event_type FROM application_verified_email_audit WHERE binding_id=$1 ORDER BY occurred_at", [id]);
+		expect(audit.rows.map(row => row.event_type)).toEqual(["ACTIVATED", "REVOKED"]);
+		await expect(repository.resolveActiveAlias({
+			oidcSubject: fixture.oidcSubject, identitySubjectId: fixture.identitySubjectId,
+			tenantId, applicationId, clientId: "eliteplus-web"
+		})).resolves.toBeUndefined();
+	});
+
+	it("isolates live lookup by subject, identity, tenant, application and client", async () => {
+		const fixture = await createFixture();
+		await insertAlias(fixture, "lookup-isolation@synthetic.test");
+		const context = { oidcSubject: fixture.oidcSubject, identitySubjectId: fixture.identitySubjectId,
+			tenantId, applicationId, clientId: "eliteplus-web" };
+		for (const key of ["oidcSubject", "identitySubjectId", "tenantId", "applicationId", "clientId"] as const) {
+			await expect(repository.resolveActiveAlias({ ...context, [key]: randomUUID() })).resolves.toBeUndefined();
+		}
+	});
+
+	it("preserves the production migration's deferred OTP-purpose boundary", async () => {
+		const fixture = await createFixture();
+		await insertAlias(fixture, "purpose-boundary@synthetic.test");
+		const client = await isolatedPool.connect();
+		try {
+			await client.query("BEGIN");
+			await client.query("ALTER TABLE verification_challenges DROP CONSTRAINT verification_challenges_purpose_check");
+			await client.query("ALTER TABLE verification_challenges ADD CONSTRAINT verification_challenges_purpose_check CHECK (purpose IN ('REGISTRATION', 'INVITATION', 'RECOVERY', 'EMAIL_CHANGE', 'AUTHENTICATION', 'SANDBOX_ALIAS')) NOT VALID");
+			await expect(client.query(`INSERT INTO verification_challenges SELECT gen_random_uuid(), tenant_id,
+				application_id, channel, purpose, destination_normalized, destination_hash, code_hash, status,
+				expires_at, attempt_count, max_attempts, send_count, last_sent_at, verified_at, consumed_at,
+				created_at, updated_at FROM verification_challenges WHERE id=$1`, [fixture.verificationId]))
+				.rejects.toMatchObject({ code: "23514", constraint: "verification_challenges_purpose_check" });
+		} finally {
+			await client.query("ROLLBACK");
+			client.release();
+		}
+	});
+
+	it.each(["alias", "B3 link"] as const)("fails closed at real OIDC endpoints after database %s revocation", async kind => {
+		ensureOidcTestEnvironment();
+		const fixture = await createFixture();
+		const bindingId = await insertAlias(fixture, `${randomUUID()}@synthetic.test`);
+		const primaryEmail = `${fixture.identitySubjectId}@synthetic.test`;
+		const lookup = vi.spyOn(identityRegistry, "findByOidcSubject").mockResolvedValue({
+			id: fixture.identitySubjectId, oidcSubject: fixture.oidcSubject, primaryProvider: "HAPI_EMAIL",
+			primaryProviderSubject: primaryEmail, email: primaryEmail, emailVerified: true, status: "ACTIVE",
+			createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+		});
+		const clients = new PostgresOIDCClientRepository(isolatedPool);
+		const service = new OIDCService({
+			authenticationProvider: {
+				async authenticate() { throw new Error("Unused synthetic provider"); },
+				async cancel() {}, async logout() {}, async status() { return { state: "idle" }; }
+			},
+			oidcClients: clients,
+			clientAuthority: { clients, applications: new PostgresApplicationRepository(isolatedPool),
+				tenants: new PostgresTenantRepository(isolatedPool) }
+		});
+		service.configureProductionAliasClaimResolver(new ProductionAliasClaimResolver(repository, {
+			claimsEnabled: () => true,
+			grants: () => [{ clientId: "eliteplus-web", applicationId, tenantId }],
+			pilotSubjects: () => new Set([fixture.oidcSubject])
+		}));
+		service.configureEmailAuthentication({
+			async consume() {
+				return { id: fixture.identitySubjectId, sub: fixture.oidcSubject, email: primaryEmail,
+					emailVerified: true, authenticationMethod: "HAPI_EMAIL", assurance: "email_otp",
+					authenticatedAt: new Date().toISOString() };
+			}
+		});
+		const app = Fastify();
+		try {
+			await app.register(formbody);
+			await service.registerEndpoints(app);
+			await app.ready();
+			const verifier = "database-alias-endpoint-verifier-123456789";
+			const authorize = () => app.inject({ method: "POST", url: "/authorize", payload: {
+				client_id: "eliteplus-web", redirect_uri: "https://synthetic.test/callback", response_type: "code",
+				scope: "openid email", nonce: randomUUID(), code_challenge: pkceChallengeFromVerifier(verifier),
+				code_challenge_method: "S256", authentication_result: "a".repeat(43)
+			} });
+			const exchange = (code: string) => app.inject({ method: "POST", url: "/token",
+				headers: { authorization: `Basic ${Buffer.from("eliteplus-web:synthetic-only").toString("base64")}`,
+					"content-type": "application/x-www-form-urlencoded" },
+				payload: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier,
+					redirect_uri: "https://synthetic.test/callback" }).toString() });
+			const authorized = await authorize();
+			const pending = await authorize();
+			expect(authorized.statusCode).toBe(200);
+			expect(pending.statusCode).toBe(200);
+			const tokens = await exchange(new URL(authorized.json().redirectUri).searchParams.get("code")!);
+			expect(tokens.statusCode).toBe(200);
+			const info = () => app.inject({ method: "GET", url: "/userinfo",
+				headers: { authorization: `Bearer ${tokens.json().access_token}` } });
+			const accepted = await info();
+			expect(accepted.statusCode).toBe(200);
+			expect(accepted.json().email_verified).toBe(true);
+			expect(accepted.json().email).not.toBe(primaryEmail);
+			if (kind === "alias") {
+				await isolatedPool.query("UPDATE application_verified_email_bindings SET status='REVOKED' WHERE id=$1", [bindingId]);
+			} else {
+				await isolatedPool.query("UPDATE application_account_links SET status='suspended' WHERE id=$1", [fixture.accountLinkId]);
+			}
+			expect((await authorize()).statusCode).toBe(403);
+			const rejected = await exchange(new URL(pending.json().redirectUri).searchParams.get("code")!);
+			expect(rejected.statusCode).toBe(400);
+			expect(rejected.json()).toEqual({ error: "invalid_grant" });
+			const invalid = await info();
+			expect(invalid.statusCode).toBe(401);
+			expect(invalid.json()).toEqual({ error: "invalid_token" });
+			expect(invalid.body).not.toContain(primaryEmail);
+		} finally {
+			await app.close();
+			lookup.mockRestore();
+		}
 	});
 });

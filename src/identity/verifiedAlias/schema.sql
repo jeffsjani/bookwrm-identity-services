@@ -67,16 +67,19 @@ BEGIN
 			RAISE EXCEPTION 'production alias bindings must be created active and unrevoked';
 		END IF;
 		SELECT l.identity_subject_id, l.application_id, l.external_account_id, l.status,
-			a.tenant_id, c.application_id AS client_application_id, s.oidc_subject,
+			a.tenant_id, a.status AS application_status, c.status AS client_status,
+			t.status AS tenant_status, c.application_id AS client_application_id, s.oidc_subject,
 			s.primary_provider, s.status AS subject_status, s.email_verified,
 			h.identity_subject_id AS consent_identity_subject_id, h.client_id AS consent_client_id,
 			h.authentication_method AS consent_authentication_method, h.status AS consent_session_status,
-			h.authenticated_at, v.channel AS verification_channel, v.purpose AS verification_purpose,
+			h.authenticated_at, h.idle_expires_at, h.absolute_expires_at,
+			v.expires_at AS verification_expires_at, v.channel AS verification_channel, v.purpose AS verification_purpose,
 			v.status AS verification_status, v.tenant_id AS verification_tenant_id,
 			v.application_id AS verification_application_id, v.destination_normalized, v.consumed_at
 		INTO linked_record
 		FROM application_account_links l
 		JOIN applications a ON a.id = l.application_id
+		JOIN tenants t ON t.id = a.tenant_id
 		JOIN oidc_clients c ON c.client_id = NEW.client_id
 		JOIN identity_subjects s ON s.id = l.identity_subject_id
 		JOIN hapi_sessions h ON h.id = NEW.consented_session_id
@@ -86,6 +89,8 @@ BEGIN
 			RAISE EXCEPTION 'production alias requires the exact active B3 account link';
 		END IF;
 		IF linked_record.status <> 'active' OR
+			linked_record.application_status <> 'active' OR
+			linked_record.client_status <> 'active' OR linked_record.tenant_status <> 'active' OR
 			linked_record.identity_subject_id <> NEW.identity_subject_id OR
 			linked_record.application_id <> NEW.application_id OR
 			linked_record.external_account_id <> NEW.external_account_id OR
@@ -95,18 +100,24 @@ BEGIN
 			linked_record.primary_provider <> 'HAPI_EMAIL' OR
 			linked_record.subject_status <> 'ACTIVE' OR linked_record.email_verified IS NOT TRUE OR
 			linked_record.consent_identity_subject_id <> NEW.identity_subject_id OR
-			linked_record.consent_client_id <> NEW.client_id OR
+			linked_record.consent_client_id IS DISTINCT FROM NEW.client_id OR
 			linked_record.consent_authentication_method <> 'HAPI_EMAIL' OR
 			linked_record.consent_session_status <> 'active' OR
+			linked_record.idle_expires_at <= NOW() OR linked_record.absolute_expires_at <= NOW() OR
+			NEW.consented_at > NOW() OR NEW.consented_at < NOW() - INTERVAL '10 minutes' OR
 			linked_record.authenticated_at > NEW.consented_at OR
 			linked_record.authenticated_at < NEW.consented_at - INTERVAL '10 minutes' OR
 			linked_record.verification_channel <> 'EMAIL' OR
 			linked_record.verification_purpose <> 'PRODUCTION_ALIAS' OR
 			linked_record.verification_status <> 'CONSUMED' OR
 			linked_record.verification_tenant_id <> NEW.tenant_id OR
-			linked_record.verification_application_id <> NEW.application_id OR
+			linked_record.verification_application_id IS DISTINCT FROM NEW.application_id OR
 			linked_record.destination_normalized <> lower(NEW.verified_email) OR
-			linked_record.consumed_at <> NEW.hapi_verified_at OR
+			linked_record.consumed_at IS DISTINCT FROM NEW.hapi_verified_at OR
+			NEW.hapi_verified_at < linked_record.authenticated_at OR
+			NEW.hapi_verified_at > NEW.consented_at OR
+			NEW.hapi_verified_at > linked_record.verification_expires_at OR
+			NEW.base44_attested_at > NOW() OR NEW.base44_attestation_valid_until <= NOW() OR
 			NEW.base44_email_verified IS NOT TRUE THEN
 			RAISE EXCEPTION 'production alias requires the exact active B3 account link';
 		END IF;

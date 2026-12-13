@@ -429,3 +429,41 @@ NO-GO if any of these occur:
 ### B5.2A boundary and next action
 
 B5.2A implements only local HAPI flags/grants, isolated alias storage and fail-closed claim resolution. It does not create alias records, install the Base44 hook, register SSO, activate clients, run schema DDL, or deploy. **B5.2B recommendation:** obtain and test the signed Base44 current-email attestation endpoint contract in an isolated non-production Base44 app, including existing-user matching, signup-deny and timeout behavior, before implementing HAPI OTP/consent enrollment.
+
+### B5.2A disposable PostgreSQL security verification (2026-12-13)
+
+Local verification uses PostgreSQL 16 in a uniquely named Docker container and database,
+random test-only credentials, a localhost-only ephemeral port and tmpfs storage.
+The database URL is supplied only to test child processes; no live database is used.
+The container, credentials and test data are removed after each run.
+The production-alias harness rejects remote hosts and databases outside the disposable
+`b52a_test_<random UUID without hyphens>` naming boundary.
+
+The four previously skipped repository cases now execute. The collision fixture was
+corrected to avoid another test's email and to assert the named case-insensitive unique
+index, rather than accidentally failing the email-normalization CHECK.
+The harness installs the real identity, session and email schemas before alias triggers.
+Additional synthetic cases verify wrong subject/account, inactive B3 ownership,
+client/application/tenant isolation, NULL evidence, revoked/expired/recent-authentication
+session requirements, OTP purpose/destination/status/timing, provenance reuse, collisions,
+immutable binding fields and terminal revocation with activation/revocation auditing.
+Real OIDC authorization, token and UserInfo endpoints reject aliases revoked directly
+or through the underlying PostgreSQL B3 link without disclosing the primary HAPI email.
+Claims/grant/pilot removal and repository failure also fail closed in endpoint tests.
+
+**Certification boundary:** these tests do not certify enrollment. The shared production
+email schema still intentionally rejects `PRODUCTION_ALIAS`; that purpose is enabled
+only in the disposable synthetic schema, with a separate test preserving the production
+constraint boundary. The schema does not record which authenticated session consumed
+the OTP, so it cannot distinguish two sessions of the same subject/client. Signed
+Base44 attestation acquisition/verification and explicit browser consent remain deferred.
+Full email/session security certification and advancement to B5.2B therefore remain
+**BLOCKED**, even when all implemented foundation controls pass. Neither production
+alias flag, production grant, live record nor deployment is activated by this verification.
+
+Final local validation: **220 passed, 0 failed, 0 skipped** across 27 suites; TypeScript
+build passes. The alias repository suite has **37 passed** (the original four plus
+33 additional database security cases). The additional OIDC suspension database
+regression uses its dedicated test URL pointed at the same disposable localhost
+database, never a configured production database. B3 and B4B regressions pass;
+the protected B4B controller/ledger hashes and production release ref are unchanged.
