@@ -30,6 +30,8 @@ import { configureRegistration } from "./registration/RegistrationComposition.js
 import { configureFaceEnrollment } from "./authenticators/FaceEnrollmentComposition.js";
 import { configureFaceSetupCeremony } from "./authenticators/FaceSetupComposition.js";
 import { configureElitePlusOwnershipProof } from "./identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
+import { ProductionAliasClaimResolver } from "./identity/verifiedAlias/ProductionAliasClaimResolver.js";
+import { PostgresProductionAliasRepository } from "./identity/verifiedAlias/PostgresProductionAliasRepository.js";
 import { registerCorsPolicy } from "./security/CorsPolicy.js";
 import { enforceDeploymentIssuerPin, HAPI_PRODUCTION_ISSUER } from "./config/IssuerPolicy.js";
 import { registerStagingTestConsole, STAGING_ISSUER } from "./oidc/StagingTestConsole.js";
@@ -117,6 +119,11 @@ let appleLinkVerifier: AppleIdentityTokenVerifier | undefined;
 let emailAuthentication: ConfiguredEmailOIDCHandoff | undefined;
 const elitePlusOwnership = configureElitePlusOwnershipProof(issuer);
 if (elitePlusOwnership?.pilot) oidcService.configureElitePlusOwnershipPilot(elitePlusOwnership.pilot);
+if (configuration.getIdentityRegistryDriver() === "postgres") {
+	oidcService.configureProductionAliasClaimResolver(
+		new ProductionAliasClaimResolver(new PostgresProductionAliasRepository())
+	);
+}
 const federatedLinkCallback = await registerAccountAuthenticationMethodRoutes(app, {
 		sessionsProvider: () => oidcService.getSessionService(),
 		transactionsProvider: () => oidcService.getFederationTransactions(),

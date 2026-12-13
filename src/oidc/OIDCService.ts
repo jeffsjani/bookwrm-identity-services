@@ -98,6 +98,13 @@ import type { HapiSession, HapiSessionAuthenticationMethod } from "../models/Hap
 import type { IdentitySubject } from "../models/IdentitySubject.js";
 import type { AuthenticationMethod } from "../models/Application.js";
 import { SANDBOX_EMAIL_ALIAS_CLIENT_ID } from "../identity/sandboxVerifiedEmail/SandboxProofContract.js";
+import {
+	ProductionAliasClaimDenied,
+	ProductionAliasClaimResolver,
+	type ProductionAliasLookup,
+	type VerifiedProductionAlias
+} from "../identity/verifiedAlias/ProductionAliasClaimResolver.js";
+import { PRODUCTION_ALIAS_CLIENT_ID } from "../identity/verifiedAlias/VerifiedAliasGrants.js";
 
 // __Host- prefix: Secure, host-only, Path=/ — the interaction handle cannot be scoped to another domain.
 const UNIVERSAL_LOGIN_COOKIE = "__Host-hapi_login";
@@ -263,6 +270,7 @@ export class OIDCService {
 		private emailAuthentication?: EmailOIDCHandoff;
 		private sandboxEmailAliasResolver?: (oidcSubject: string, clientId: string) =>
 			Promise<{ email: string; emailVerified: true } | undefined>;
+		private productionAliasClaimResolver?: ProductionAliasClaimResolver;
 		private readonly oidcClients: OIDCClientRepository;
 		private readonly clientAuthority: H1ClientAuthority;
 		private readonly claimsService: ClaimsService;
@@ -324,6 +332,10 @@ export class OIDCService {
 
 		configureSandboxVerifiedEmailAliasResolver(resolver: NonNullable<OIDCService["sandboxEmailAliasResolver"]>): void {
 				this.sandboxEmailAliasResolver = resolver;
+		}
+
+		configureProductionAliasClaimResolver(resolver: ProductionAliasClaimResolver): void {
+				this.productionAliasClaimResolver = resolver;
 		}
 
 		configureElitePlusOwnershipPilot(scope: ElitePlusOwnershipPilotScope): void {
@@ -747,8 +759,16 @@ export class OIDCService {
 								});
 
 								// Release Patch 6.1: resolve current claims live from the Identity Registry, not from the access token record.
-									const currentClaims = await this.resolveClaimsForClient(tokenRecord.sub,
-										tokenRecord.clientId, tokenRecord.scope);
+								let currentClaims: Awaited<ReturnType<OIDCService["resolveClaimsForClient"]>>;
+								try {
+									currentClaims = await this.resolveClaimsForClient(tokenRecord.sub,
+										tokenRecord.clientId, tokenRecord.scope, tokenRecord.authenticationMethod);
+								} catch (err) {
+									if (!(err instanceof ProductionAliasClaimDenied)) throw err;
+									reply.code(401);
+									error = "Production alias authorization is no longer valid";
+									return { error: "invalid_token" };
+								}
 								try {
 									await this.requireSandboxSubject(clientId, tokenRecord.sub, tokenRecord.authenticationMethod, {
 										email: currentClaims.primaryEmail, emailVerified: currentClaims.primaryEmailVerified
@@ -997,7 +1017,8 @@ export class OIDCService {
 								}
 								// Release Patch 6.1: the code only carries userId/userSub -- mutable claims are re-resolved live from the
 								// Identity Registry here, so an Identity Registry update after code issuance is never missed.
-							const currentClaims = await this.resolveClaimsForClient(codeRecord.userSub, clientId, codeRecord.scope);
+							const currentClaims = await this.resolveClaimsForClient(
+								codeRecord.userSub, clientId, codeRecord.scope, codeRecord.authenticationMethod);
 							const authenticatedUser: AuthenticatedUser = {
 									id: codeRecord.userId,
 									sub: codeRecord.userSub,
@@ -1104,6 +1125,9 @@ export class OIDCService {
 								};
 						} catch (err) {
 								error = isStagingConsoleInternalRequest(request) ? "staging_console_verification_failed" : err instanceof Error ? err.message : "unknown_error";
+								if (err instanceof ProductionAliasClaimDenied) {
+									return reply.code(400).send({ error: "invalid_grant" });
+								}
 								if (err instanceof VerificationError) return reply.code(400).send({ error: "unauthorized_client" });
 								throw err;
 						} finally {
@@ -1380,6 +1404,14 @@ export class OIDCService {
 				}
 				await requireApplicationMethod(context.clientId, this.clientAuthority,
 						this.applicationMethodFor(user.authenticationMethod));
+				if (context.clientId === PRODUCTION_ALIAS_CLIENT_ID) {
+					try {
+						await this.resolveProductionAliasForClient(user.sub, context.clientId, context.scope, user.authenticationMethod);
+					} catch (error) {
+						if (!(error instanceof ProductionAliasClaimDenied)) throw error;
+						throw new VerificationError("PRODUCTION_ALIAS_REQUIRED", 403);
+					}
+				}
 				await this.requireSandboxSubject(context.clientId, user.sub, user.authenticationMethod);
 				requireSandboxLeaseBinding(context.clientId, context.sandboxLease);
 				const authorizationCode = this.createAuthorizationCode();
@@ -2705,7 +2737,8 @@ export class OIDCService {
 				};
 		}
 
-		private async resolveClaimsForClient(oidcSubject: string, clientId: string, scope: string): Promise<{
+		protected async resolveClaimsForClient(oidcSubject: string, clientId: string, scope: string,
+				authenticationMethod?: AuthenticatedUser["authenticationMethod"]): Promise<{
 			email?: string;
 			emailVerified?: boolean;
 			name?: string;
@@ -2716,6 +2749,10 @@ export class OIDCService {
 		}> {
 			const canonical = await this.resolveCurrentClaims(oidcSubject);
 			const claims = { ...canonical, primaryEmail: canonical.email, primaryEmailVerified: canonical.emailVerified };
+			if (clientId === PRODUCTION_ALIAS_CLIENT_ID) {
+				const alias = await this.resolveProductionAliasForClient(oidcSubject, clientId, scope, authenticationMethod);
+				return { ...claims, email: alias.email, emailVerified: true };
+			}
 			if (clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID || !scope.split(/\s+/).includes("email") ||
 				!featureFlags.isSandboxVerifiedEmailAliasEnabled() ||
 				!this.sandboxEmailAliasResolver) return claims;
@@ -2728,6 +2765,29 @@ export class OIDCService {
 				emailAlias: alias.email,
 				emailAliasVerified: true
 			};
+		}
+
+		private async resolveProductionAliasForClient(oidcSubject: string, clientId: string, scope: string,
+				authenticationMethod?: AuthenticatedUser["authenticationMethod"]): Promise<VerifiedProductionAlias> {
+			if (clientId !== PRODUCTION_ALIAS_CLIENT_ID || authenticationMethod !== "HAPI_EMAIL" ||
+				!scope.split(/\s+/).includes("email") || !this.productionAliasClaimResolver) {
+				throw new ProductionAliasClaimDenied();
+			}
+			const subject = await identityRegistry.findByOidcSubject(oidcSubject);
+			if (!subject || subject.oidcSubject !== oidcSubject || subject.status !== "ACTIVE" ||
+				subject.primaryProvider !== "HAPI_EMAIL" || subject.emailVerified !== true ||
+				subject.email !== subject.primaryProviderSubject) {
+				throw new ProductionAliasClaimDenied();
+			}
+			const registration = await resolveRegisteredClient(clientId, this.clientAuthority);
+			const lookup: ProductionAliasLookup = {
+				oidcSubject: subject.oidcSubject,
+				identitySubjectId: subject.id,
+				tenantId: registration.tenant.id,
+				applicationId: registration.application.id,
+				clientId
+			};
+			return this.productionAliasClaimResolver.resolve(lookup);
 		}
 
 		// Release Patch 6.2: read-only diagnostics snapshot for /diagnostics/claims -- reuses resolveCurrentClaims

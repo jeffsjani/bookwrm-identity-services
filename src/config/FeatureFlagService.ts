@@ -61,6 +61,14 @@ export class FeatureFlagService {
 				return configuration.getFeatureFlag("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED", false);
 		}
 
+		isProductionAliasClaimsEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_PRODUCTION_ALIAS_CLAIMS_ENABLED", false);
+		}
+
+		isProductionAliasEnrollmentEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_PRODUCTION_ALIAS_ENROLLMENT_ENABLED", false);
+		}
+
 		isMemberPortalEnabled(): boolean {
 				return configuration.getFeatureFlag("HAPI_MEMBER_PORTAL_ENABLED", false);
 		}
