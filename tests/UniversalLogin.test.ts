@@ -1082,6 +1082,39 @@ describe("H6 Universal Login", () => {
 		}
 	});
 
+	it("B5.3B: only the approved staging-web login receives an enrollment-scoped session", async () => {
+		setFlag(true);
+		for (const scenario of ["approved", "other-subject", "other-oidc-subject", "disabled"] as const) {
+			const sessions = new InMemoryHapiSessionRepository();
+			const f = await emailFixture({ clientId: "staging-web", sessionService: new HapiSessionService(sessions) });
+			const resolver = { resolve: vi.fn(async () => { throw new ProductionAliasClaimDenied(); }) };
+			f.oidc.configureStagingAlias({ claimResolver: resolver as unknown as ProductionAliasClaimResolver,
+				...(scenario === "disabled" ? {} : { enrollmentEntry: {
+					identitySubjectId: scenario === "other-subject" ? randomUUID() : f.subject.id,
+					oidcSubject: scenario === "other-oidc-subject" ? randomUUID() : f.subject.oidcSubject,
+					path: "/account/staging-verified-alias" } }) });
+			try {
+				const interaction = await beginInteraction(f, `b53b-${randomUUID()}`, { client_id: "staging-web" });
+				await startEmail(f, interaction, KNOWN_EMAIL);
+				const completed = await submitCode(f, interaction, f.delivery.messages[0].code);
+				expect(completed.statusCode).toBe(303);
+				const sid = setCookies(completed).find(cookie => cookie.startsWith(`${HAPI_SESSION_COOKIE}=`));
+				if (scenario === "approved") {
+					expect(sid).toBeDefined();
+					const token = sid!.split(";")[0].slice(HAPI_SESSION_COOKIE.length + 1);
+					expect(await f.oidc.getSessionService().resolveSession(token)).toMatchObject({
+						identitySubjectId: f.subject.id, clientId: STAGING_ALIAS_CLIENT_ID, authenticationMethod: "HAPI_EMAIL"
+					});
+				} else {
+					expect(sid).toBeUndefined();
+				}
+			} finally {
+				f.lookup.mockRestore();
+				await f.app.close();
+			}
+		}
+	});
+
 	it("PKCE is preserved: a wrong code_verifier cannot redeem the Universal Login code", async () => {
 		setFlag(true);
 		const f = await emailFixture();

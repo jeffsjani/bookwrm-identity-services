@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS staging_alias_challenges (
 	application_id UUID NOT NULL REFERENCES applications(id),
 	tenant_id UUID NOT NULL REFERENCES tenants(id),
 	client_id TEXT NOT NULL REFERENCES oidc_clients(client_id) CHECK (client_id = 'eliteplus-staging-sso'),
-	account_link_id UUID NOT NULL REFERENCES application_account_links(id),
+	account_link_id UUID REFERENCES application_account_links(id),
 	external_account_id TEXT NOT NULL,
 	email TEXT NOT NULL,
 	issued_at TIMESTAMPTZ NOT NULL,
@@ -92,3 +92,6 @@ CREATE TABLE IF NOT EXISTS staging_alias_challenges (
 	CHECK (consumed_at IS NULL OR verification_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS staging_alias_challenges_session_idx ON staging_alias_challenges (session_id, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS staging_alias_challenges_attestation_unique_idx
+	ON staging_alias_challenges (attestation_id) WHERE attestation_id IS NOT NULL;
+ALTER TABLE staging_alias_challenges ALTER COLUMN account_link_id DROP NOT NULL;

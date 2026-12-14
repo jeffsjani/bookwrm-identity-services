@@ -98,6 +98,7 @@ CREATE INDEX IF NOT EXISTS application_verified_email_audit_binding_idx
 
 CREATE OR REPLACE FUNCTION guard_application_verified_email_binding() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE linked_record RECORD;
+	staging_suspended BOOLEAN := FALSE;
 BEGIN
 	IF TG_OP = 'INSERT' THEN
 		IF NEW.status <> 'ACTIVE' OR NEW.revoked_at IS NOT NULL OR NEW.revocation_reason IS NOT NULL THEN
@@ -125,9 +126,14 @@ BEGIN
 		IF NOT FOUND THEN
 			RAISE EXCEPTION 'production alias requires the exact active B3 account link';
 		END IF;
+		IF NEW.client_id = 'eliteplus-staging-sso' AND linked_record.client_status = 'suspended'
+			AND to_regclass('hapi_environment_marker') IS NOT NULL THEN
+			EXECUTE 'SELECT EXISTS (SELECT 1 FROM hapi_environment_marker WHERE singleton AND issuer = $1)'
+				INTO staging_suspended USING 'https://id-staging.hapiinc.com';
+		END IF;
 		IF linked_record.status <> 'active' OR
 			linked_record.application_status <> 'active' OR
-			linked_record.client_status <> 'active' OR linked_record.tenant_status <> 'active' OR
+			(linked_record.client_status <> 'active' AND NOT staging_suspended) OR linked_record.tenant_status <> 'active' OR
 			linked_record.identity_subject_id <> NEW.identity_subject_id OR
 			linked_record.application_id <> NEW.application_id OR
 			linked_record.external_account_id <> NEW.external_account_id OR

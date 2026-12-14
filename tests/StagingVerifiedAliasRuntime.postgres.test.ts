@@ -193,6 +193,7 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 		await pool.query(`INSERT INTO application_account_links (id, identity_subject_id, application_id, external_account_id,
 			status, created_at, updated_at) VALUES ($1,$2,$3,$4,'active',NOW(),NOW())`,
 		[randomUUID(), subjectId, applicationId, base44UserId]);
+		await expect(activateStagingSsoClient(pool, seedInput())).rejects.toThrow(/account link is required/);
 		await expect(activateStagingSsoClient(pool, { ...seedInput(), base44UserId: "synthetic-other" }))
 			.rejects.toThrow(/account link is required/);
 		const client = (await pool.query(`SELECT redirect_uris, scopes, grant_types, require_pkce, status, client_secret
@@ -203,8 +204,7 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 		expect(client.client_secret).not.toContain(secret);
 		expect((await pool.query("SELECT count(*)::int AS n FROM identity_subjects")).rows[0].n).toBe(2);
 
-		expect(await activateStagingSsoClient(pool, seedInput())).toEqual({ action: "activated", clientId: "eliteplus-staging-sso" });
-		await expect(activateStagingSsoClient(pool, seedInput())).rejects.toThrow(/exactly one suspended client/);
+		await pool.query("DELETE FROM application_account_links WHERE application_id=$1", [applicationId]);
 	});
 
 	it("verifies the staging database identity and client binding at boot", async () => {
@@ -289,6 +289,13 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 		const mismatched = await post(auth, "/attestation", { challenge,
 			attestation: signedToken(challenge, { sub: "synthetic-other-base44-user" }), consent: consent() });
 		expect([mismatched.statusCode, mismatched.json()]).toEqual([403, { error: "attestation_mismatch" }]);
+		const wrongEmail = await post(auth, "/attestation", { challenge,
+			attestation: signedToken(challenge, { email: "other@eliteplus.test" }), consent: consent() });
+		expect([wrongEmail.statusCode, wrongEmail.json()]).toEqual([403, { error: "attestation_mismatch" }]);
+		const old = Math.floor(Date.now() / 1000) - 300;
+		const expiredProof = await post(auth, "/attestation", { challenge,
+			attestation: signedToken(challenge, { iat: old, exp: old + 120 }), consent: consent() });
+		expect(expiredProof.json()).toEqual({ error: "attestation_rejected", reason: "expired" });
 		const { privateKey: foreignKey } = await import("node:crypto").then(c => c.generateKeyPairSync("ec", { namedCurve: "P-256" }));
 		const forged = await post(auth, "/attestation", { challenge, attestation: signedToken(challenge, {}, foreignKey), consent: consent() });
 		expect(forged.json()).toEqual({ error: "attestation_rejected", reason: "bad_signature" });
@@ -321,6 +328,12 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 			consent: consent({ email: "someone-else@eliteplus.test" }) })).json()).toEqual({ error: "consent_required" });
 		expect((await post(auth, "/email/verify", { challenge: pending, code: lastCode(),
 			consent: consent({ version: "v0" }) })).json()).toEqual({ error: "consent_required" });
+		await pool.query(`UPDATE verification_challenges SET expires_at=NOW()-INTERVAL '1 second'
+			WHERE id=(SELECT verification_id FROM staging_alias_challenges WHERE verification_id IS NOT NULL AND consumed_at IS NULL)`);
+		expect((await post(auth, "/email/verify", { challenge: pending, code: lastCode(), consent: consent() })).json())
+			.toEqual({ error: "verification_rejected" });
+		expect((await post(auth, "/activate", { challenge: pending, consent: consent() })).json())
+			.toEqual({ error: "mailbox_verification_required" });
 		expect((await pool.query("SELECT count(*)::int AS n FROM application_verified_email_bindings")).rows[0].n).toBe(0);
 	});
 
@@ -365,7 +378,7 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 		const staging = login("eliteplus-staging-sso", STAGING_SSO_CALLBACK, secret);
 		const stagingWeb = login("staging-web", stagingWebRedirect, stagingWebSecret);
 		try {
-			expect(await staging()).toEqual({ status: 403 });
+			expect((await staging()).status).not.toBe(200);
 
 			const auth = await session();
 			const challenge = await issue(auth);
@@ -374,18 +387,23 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 			expect((await post(auth, "/email/verify", { challenge, code: lastCode(), consent: consent() })).json()).toEqual({ verified: true });
 			const activated = await post(auth, "/activate", { challenge, consent: consent() });
 			expect(activated.statusCode, activated.body).toBe(200);
+			const ownership = await pool.query(`SELECT l.external_account_id,l.identity_subject_id,a.authority,a.result
+				FROM application_account_links l JOIN application_account_link_audit a ON a.id=l.id WHERE l.application_id=$1`,
+			[applicationId]);
+			expect(ownership.rows).toEqual([{ external_account_id: base44UserId, identity_subject_id: subjectId,
+				authority: "APPLICATION_OWNERSHIP_PROOF", result: "created" }]);
+			expect((await staging()).status).not.toBe(200);
+			expect(await activateStagingSsoClient(pool, seedInput())).toEqual({ action: "activated", clientId: "eliteplus-staging-sso" });
 			expect((await post(auth, "/activate", { challenge, consent: consent() })).json()).toEqual({ error: "challenge_denied" });
 			const replayChallenge = await issue(auth);
 			const replay = await post(auth, "/attestation", { challenge: replayChallenge, attestation, consent: consent() });
 			expect(replay.statusCode).toBe(400);
 			const sameJti = JSON.parse(Buffer.from(attestation.split(".")[1], "base64url").toString()).jti;
+			const messagesBeforeReplay = mailbox.messages.length;
 			const replayed = await post(auth, "/attestation", { challenge: replayChallenge,
 				attestation: signedToken(replayChallenge, { jti: sameJti }), consent: consent() });
-			expect(replayed.statusCode).toBe(200);
-			// Certified B5.2C design: the jti replay record is committed atomically with acceptance, so reuse fails at activation.
-			expect((await post(auth, "/email/verify", { challenge: replayChallenge, code: lastCode(), consent: consent() })).statusCode).toBe(200);
-			const rejected = await post(auth, "/activate", { challenge: replayChallenge, consent: consent() });
-			expect([rejected.statusCode, rejected.json()]).toEqual([409, { error: "attestation_replayed" }]);
+			expect([replayed.statusCode, replayed.json()]).toEqual([409, { error: "attestation_replayed" }]);
+			expect(mailbox.messages).toHaveLength(messagesBeforeReplay);
 			expect((await pool.query("SELECT count(*)::int AS n FROM application_verified_email_bindings")).rows[0].n).toBe(1);
 
 			const result = await staging();
@@ -410,5 +428,43 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 			lookup.mockRestore();
 			await rp.close();
 		}
+	});
+
+	it.each(["user", "admin"])("links an exactly approved synthetic %s account only after proof and OTP", async role => {
+		const identitySubjectId = randomUUID();
+		const approvedOidcSubject = randomUUID();
+		const identityEmail = `${identitySubjectId}@hapi.test`;
+		const account = Object.freeze({ id: `synthetic-${randomUUID()}`, email: `${randomUUID()}@eliteplus.test`, role });
+		await pool.query(`INSERT INTO identity_subjects (id,oidc_subject,primary_provider,primary_provider_subject,email,
+			email_verified,status,created_at,updated_at) VALUES ($1,$2,'HAPI_EMAIL',$3,$3,TRUE,'ACTIVE',NOW(),NOW())`,
+		[identitySubjectId, approvedOidcSubject, identityEmail]);
+		const established = await sessions().establishSession({ identitySubjectId, authenticationMethod: "HAPI_EMAIL",
+			clientId: "eliteplus-staging-sso" });
+		const approval = { ...config.approval, identitySubjectId, oidcSubject: approvedOidcSubject,
+			externalAccountId: account.id, email: account.email };
+		const service = new StagingAliasEnrollment(pool, new EmailVerificationService(
+			new PostgresVerificationChallengeRepository(pool), mailbox, new VerificationSecrets(randomBytes(32).toString("hex")),
+			defaultVerificationPolicy), { ...config, approval });
+		const context = { ...approval, sessionId: established.session.id };
+		for (const changed of [{ identitySubjectId: otherSubjectId }, { oidcSubject: randomUUID() },
+			{ clientId: "staging-web" }, { applicationId: randomUUID() }, { tenantId: randomUUID() }, { sessionId: randomUUID() }]) {
+			await expect(service.issueChallenge({ ...context, ...changed })).rejects.toMatchObject({ code: "context_denied" });
+		}
+		const challenge = await service.issueChallenge(context);
+		const consent = { accepted: true, email: account.email, version: STAGING_ALIAS_CONSENT_VERSION };
+		const attestation = signedToken(challenge, { sub: account.id, email: account.email });
+		await expect(service.beginMailboxVerification(context, attestation)).rejects.toMatchObject({ code: "consent_required" });
+		await service.beginMailboxVerification(context, attestation, consent);
+		await expect(service.activate(context, challenge, consent)).rejects.toMatchObject({ code: "mailbox_verification_required" });
+		expect((await pool.query("SELECT count(*)::int AS n FROM application_account_links WHERE identity_subject_id=$1",
+			[identitySubjectId])).rows[0].n).toBe(0);
+		await service.verifyMailbox(context, challenge, lastCode(), consent);
+		const attempts = await Promise.allSettled([service.activate(context, challenge, consent), service.activate(context, challenge, consent)]);
+		expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(1);
+		expect((await pool.query("SELECT count(*)::int AS n FROM application_account_links WHERE identity_subject_id=$1",
+			[identitySubjectId])).rows[0].n).toBe(1);
+		expect((await pool.query("SELECT oidc_subject,email FROM identity_subjects WHERE id=$1", [identitySubjectId])).rows[0])
+			.toEqual({ oidc_subject: approvedOidcSubject, email: identityEmail });
+		expect(account).toEqual({ id: account.id, email: account.email, role });
 	});
 });

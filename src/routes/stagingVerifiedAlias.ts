@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { VerificationError } from "../email/VerificationChallenge.js";
-import { resolveH1ClientAuthority, type H1ClientAuthority } from "../identity/H1ClientAuthority.js";
+import type { H1ClientAuthority } from "../identity/H1ClientAuthority.js";
 import type { IdentityRegistry } from "../identity/IdentityRegistry.js";
 import {
 	HAPI_CSRF_COOKIE,
@@ -111,7 +111,7 @@ function pageScript(csrf: string, consentVersion: string, email: string): string
 })();`;
 }
 
-function renderPage(input: { primaryEmail: string; aliasEmail: string; active: boolean; csrf: string; consentVersion: string }) {
+function renderPage(input: { primaryEmail: string; aliasEmail: string; accountId: string; active: boolean; csrf: string; consentVersion: string }) {
 	return renderHapiPage({
 		title: "Verify Elite+ staging email | HAPI ID",
 		heading: "Verify your Elite+ staging email",
@@ -126,7 +126,7 @@ function renderPage(input: { primaryEmail: string; aliasEmail: string; active: b
 <input id="challenge-value" type="text" readonly autocomplete="off" spellcheck="false">
 <label for="attestation-value">Signed Elite+ staging attestation</label>
 <textarea id="attestation-value" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-<label><input id="alias-consent" type="checkbox"> I consent to HAPI ID sharing the verified email ${escapeHtml(input.aliasEmail)} with Elite+ HAPI SSO Staging. My HAPI ID and primary email do not change.</label>
+<label><input id="alias-consent" type="checkbox"> I consent to linking Elite+ staging account ${escapeHtml(input.accountId)} to my HAPI ID and sharing the verified email ${escapeHtml(input.aliasEmail)} with Elite+ HAPI SSO Staging. My HAPI ID and primary email do not change.</label>
 <button id="submit-attestation" type="button">Verify attestation and send code</button></div>
 <div id="verify-stage" hidden><form id="verify-form">
 <label for="alias-code">HAPI verification code</label><input id="alias-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required>
@@ -185,9 +185,13 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 				deny(403, "subject_not_eligible");
 				return undefined;
 			}
-			const registered = await resolveH1ClientAuthority(session.clientId, dependencies.authority);
-			if (registered.clientId !== approval.clientId || registered.context.applicationId !== approval.applicationId ||
-				registered.context.tenantId !== approval.tenantId) {
+			const target = await dependencies.authority.clients.findByClientId(approval.clientId);
+			const application = target && await dependencies.authority.applications.findById(target.applicationId);
+			const tenant = application && await dependencies.authority.tenants.findById(application.tenantId);
+			if (!target || !target.clientSecret || target.tokenEndpointAuthMethod === "none" ||
+				!["active", "suspended"].includes(target.status) || !application || application.status !== "active" ||
+				!application.allowedAuthenticationMethods.includes("HAPI_EMAIL") || !tenant || tenant.status !== "active" ||
+				application.id !== approval.applicationId || tenant.id !== approval.tenantId) {
 				deny(403, "application_not_authorized");
 				return undefined;
 			}
@@ -226,6 +230,7 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 		const rendered = renderPage({
 			primaryEmail: authorized.primaryEmail,
 			aliasEmail: dependencies.enrollment.approvedEmail,
+			accountId: approval.externalAccountId,
 			active: await dependencies.enrollment.hasActiveAlias(authorized.context),
 			csrf: cookie(request, HAPI_CSRF_COOKIE)!,
 			consentVersion: dependencies.enrollment.consentVersion

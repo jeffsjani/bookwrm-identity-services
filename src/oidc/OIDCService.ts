@@ -3098,7 +3098,10 @@ export class OIDCService {
 					featureFlags.isSandboxVerifiedEmailAliasEnabled() && principal.authenticationMethod === "HAPI_EMAIL";
 				const stagingAliasSession = stagingAliasEnrollment && isStagingAliasClient(clientId) &&
 					principal.authenticationMethod === "HAPI_EMAIL" && principal.id === this.stagingAliasEnrollmentEntry?.identitySubjectId;
-				if ((!elitePlusPilot && !sandboxAliasSession && !stagingAliasSession && !featureFlags.isPersistentSessionsEnabled()) ||
+				const stagingBootstrapSession = clientId === "staging-web" && principal.authenticationMethod === "HAPI_EMAIL" &&
+					principal.id === this.stagingAliasEnrollmentEntry?.identitySubjectId &&
+					principal.sub === this.stagingAliasEnrollmentEntry?.oidcSubject;
+				if ((!elitePlusPilot && !sandboxAliasSession && !stagingAliasSession && !stagingBootstrapSession && !featureFlags.isPersistentSessionsEnabled()) ||
 						!principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
 						return undefined;
 				}
@@ -3108,12 +3111,12 @@ export class OIDCService {
 						const established = await this.getSessionService().establishSession({
 								identitySubjectId: principal.id,
 								authenticationMethod: principal.authenticationMethod as HapiSessionAuthenticationMethod,
-								clientId,
+								clientId: stagingBootstrapSession ? STAGING_ALIAS_CLIENT_ID : clientId,
 								...(typeof userAgent === "string" ? { userAgent } : {}),
 								...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
 								...(supersedes !== undefined ? { supersedesSessionToken: supersedes } : {})
 						});
-						return (elitePlusPilot || sandboxAliasSession || stagingAliasSession || featureFlags.isAccountLinkingApiEnabled())
+						return (elitePlusPilot || sandboxAliasSession || stagingAliasSession || stagingBootstrapSession || featureFlags.isAccountLinkingApiEnabled())
 								? [established.setCookie, established.csrfCookie] : [established.setCookie];
 				} catch (error) {
 						request.log.error({ event: "HAPI_SESSION_ESTABLISH_FAILED" }, "Failed to establish HAPI session");

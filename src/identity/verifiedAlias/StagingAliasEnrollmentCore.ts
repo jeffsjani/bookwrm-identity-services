@@ -23,6 +23,7 @@ type Challenge = {
 	challenge_hash: string;
 	attestation_id: string | null;
 	verification_id: string | null;
+	account_link_id: string | null;
 };
 
 // Table names are interpolated into SQL, so only these fixed identifiers are accepted.
@@ -43,6 +44,7 @@ export type StagingEnrollmentOptions = {
 	clientId: AliasResolverClientId;
 	consentVersion: string;
 	requireConsentBeforeMailbox?: boolean;
+	createOwnershipLink?: boolean;
 };
 
 function challengeHash(challenge: string): string {
@@ -114,16 +116,25 @@ export class StagingAliasEnrollmentCore {
 		if (claims.sub !== this.approval.externalAccountId || claims.email !== this.approval.email) {
 			throw new StagingEnrollmentDenied("attestation_mismatch");
 		}
-		await withPostgresTransaction(async client => {
-			const pending = await this.lockChallenge(client, context, claims.challenge);
-			if (pending.attestation_id) throw new StagingEnrollmentDenied("challenge_denied");
-			const reserved = await client.query(`UPDATE ${this.table} SET
-				attestation_id=$2, attested_at=to_timestamp($3), attestation_expires_at=to_timestamp($4)
-				WHERE challenge_hash=$1 AND expires_at > clock_timestamp() AND to_timestamp($4) > clock_timestamp()
-					AND $3 >= FLOOR(EXTRACT(EPOCH FROM issued_at)) RETURNING challenge_hash`,
-			[pending.challenge_hash, claims.jti, claims.iat, claims.exp]);
-			if (!reserved.rows.length) throw new StagingEnrollmentDenied("challenge_denied");
-		}, this.pool);
+		try {
+			await withPostgresTransaction(async client => {
+				const pending = await this.lockChallenge(client, context, claims.challenge);
+				if (pending.attestation_id) throw new StagingEnrollmentDenied("challenge_denied");
+				const reserved = await client.query(`UPDATE ${this.table} SET
+					attestation_id=$2, attested_at=to_timestamp($3), attestation_expires_at=to_timestamp($4)
+					WHERE challenge_hash=$1 AND expires_at > clock_timestamp() AND to_timestamp($4) > clock_timestamp()
+						AND $3 >= FLOOR(EXTRACT(EPOCH FROM issued_at)) RETURNING challenge_hash`,
+				[pending.challenge_hash, claims.jti, claims.iat, claims.exp]);
+				if (!reserved.rows.length) throw new StagingEnrollmentDenied("challenge_denied");
+			}, this.pool);
+		} catch (error) {
+			if (this.options.createOwnershipLink && error && typeof error === "object" &&
+				"code" in error && error.code === "23505" && "constraint" in error &&
+				error.constraint === "staging_alias_challenges_attestation_unique_idx") {
+				throw new StagingEnrollmentDenied("attestation_replayed");
+			}
+			throw error;
+		}
 
 		// Reserve before handing off to the OTP service so a duplicate request cannot start a second delivery.
 		const { challengeId } = await this.verification.start(context, claims.email, purpose);
@@ -154,6 +165,22 @@ export class StagingAliasEnrollmentCore {
 					AND verified_at IS NOT NULL AND verified_at <= NOW() AND expires_at > clock_timestamp()
 				RETURNING id`, [pending.verification_id, context.tenantId, context.applicationId, this.approval.email]);
 			if (!consumed.rows.length) throw new StagingEnrollmentDenied("mailbox_verification_required");
+			if (!pending.account_link_id) {
+				if (!this.options.createOwnershipLink) throw new StagingEnrollmentDenied("context_denied");
+				const linkId = randomUUID();
+				const link = await client.query(`INSERT INTO application_account_links
+					(id,identity_subject_id,application_id,external_account_id,status,created_at,updated_at)
+					VALUES ($1,$2,$3,$4,'active',NOW(),NOW()) ON CONFLICT DO NOTHING RETURNING id`,
+				[linkId, context.identitySubjectId, context.applicationId, this.approval.externalAccountId]);
+				if (!link.rows.length) throw new StagingEnrollmentDenied("context_denied");
+				await client.query(`INSERT INTO application_account_link_audit
+					(id,identity_subject_id,application_id,external_account_id,authority,client_id,request_id,authentication_method,result)
+					VALUES ($1,$2,$3,$4,'APPLICATION_OWNERSHIP_PROOF',$5,$6,'HAPI_EMAIL','created')`,
+				[linkId, context.identitySubjectId, context.applicationId, this.approval.externalAccountId,
+					context.clientId, `b53b:${pending.challenge_hash}`]);
+				await client.query(`UPDATE ${this.table} SET account_link_id=$2 WHERE challenge_hash=$1`,
+					[pending.challenge_hash, linkId]);
+			}
 			await client.query(`INSERT INTO production_alias_otp_session_proofs
 				(verification_id, consumed_session_id, identity_subject_id, client_id, consumed_at, created_at)
 				VALUES ($1,$2,$3,$4,NOW(),NOW())`, [pending.verification_id, context.sessionId,
@@ -193,36 +220,44 @@ export class StagingAliasEnrollmentCore {
 			context.applicationId, context.tenantId, context.clientId];
 	}
 
-	private async lockActiveContext(client: PostgresClient, context: AuthenticatedStagingContext): Promise<string> {
+	private async lockActiveContext(client: PostgresClient, context: AuthenticatedStagingContext): Promise<string | null> {
 		const approved = this.approval;
 		if (context.identitySubjectId !== approved.identitySubjectId || context.oidcSubject !== approved.oidcSubject ||
 			context.applicationId !== approved.applicationId || context.tenantId !== approved.tenantId ||
 			context.clientId !== approved.clientId) throw new StagingEnrollmentDenied("context_denied");
-		const result = await client.query<{ id: string }>(`SELECT l.id FROM hapi_sessions h
+		const result = await client.query(`SELECT h.id FROM hapi_sessions h
 			JOIN identity_subjects s ON s.id=h.identity_subject_id
 			JOIN oidc_clients c ON c.client_id=h.client_id
 			JOIN applications a ON a.id=c.application_id
 			JOIN tenants t ON t.id=a.tenant_id
-			JOIN application_account_links l ON l.identity_subject_id=s.id AND l.application_id=a.id
 			WHERE h.id=$1 AND s.id=$2 AND s.oidc_subject=$3 AND a.id=$4 AND t.id=$5 AND c.client_id=$6
-				AND l.external_account_id=$7 AND l.status='active'
 				AND h.status='active' AND h.authentication_method='HAPI_EMAIL'
 				AND h.idle_expires_at > clock_timestamp() AND h.absolute_expires_at > clock_timestamp()
 				AND h.authenticated_at <= NOW() AND h.authenticated_at >= NOW() - INTERVAL '10 minutes'
 				AND s.status='ACTIVE' AND s.primary_provider='HAPI_EMAIL'
 				AND s.email_verified IS TRUE AND s.email=s.primary_provider_subject
-				AND c.status='active' AND a.status='active' AND t.status='active'
-			FOR SHARE OF h,s,c,a,t,l`, [...this.contextValues(context), approved.externalAccountId]);
+				AND (c.status='active' OR ($7::boolean AND c.client_id='eliteplus-staging-sso' AND c.status='suspended'))
+				AND a.status='active' AND t.status='active'
+			FOR SHARE OF h,s,c,a,t`, [...this.contextValues(context), this.options.createOwnershipLink === true]);
 		if (!result.rows[0]) throw new StagingEnrollmentDenied("context_denied");
-		return result.rows[0].id;
+		const links = await client.query<{ id: string; identity_subject_id: string; external_account_id: string; status: string }>(
+			`SELECT id, identity_subject_id, external_account_id, status FROM application_account_links
+			WHERE application_id=$1 AND (identity_subject_id=$2 OR external_account_id=$3) FOR SHARE`,
+		[context.applicationId, context.identitySubjectId, approved.externalAccountId]);
+		if (!links.rows.length && this.options.createOwnershipLink) return null;
+		if (links.rows.length !== 1 || links.rows[0].identity_subject_id !== context.identitySubjectId ||
+			links.rows[0].external_account_id !== approved.externalAccountId || links.rows[0].status !== "active") {
+			throw new StagingEnrollmentDenied("context_denied");
+		}
+		return links.rows[0].id;
 	}
 
 	private async lockChallenge(client: PostgresClient, context: AuthenticatedStagingContext, challenge: string): Promise<Challenge> {
 		const hash = challengeHash(challenge);
 		const linkId = await this.lockActiveContext(client, context);
-		const result = await client.query<Challenge>(`SELECT challenge_hash, attestation_id, verification_id
+		const result = await client.query<Challenge>(`SELECT challenge_hash, attestation_id, verification_id, account_link_id
 			FROM ${this.table} WHERE challenge_hash=$1 AND session_id=$2 AND identity_subject_id=$3
-				AND oidc_subject=$4 AND application_id=$5 AND tenant_id=$6 AND client_id=$7 AND account_link_id=$8
+				AND oidc_subject=$4 AND application_id=$5 AND tenant_id=$6 AND client_id=$7 AND account_link_id IS NOT DISTINCT FROM $8
 				AND external_account_id=$9 AND email=$10 AND consumed_at IS NULL AND expires_at > clock_timestamp()
 				AND (attestation_expires_at IS NULL OR attestation_expires_at > clock_timestamp())
 			FOR UPDATE`, [hash, ...this.contextValues(context), linkId, this.approval.externalAccountId, this.approval.email]);

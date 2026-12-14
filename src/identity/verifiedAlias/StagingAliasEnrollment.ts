@@ -12,7 +12,8 @@ export class StagingAliasEnrollment extends StagingAliasEnrollmentCore {
 			table: "staging_alias_challenges",
 			clientId: STAGING_ALIAS_CLIENT_ID,
 			consentVersion: STAGING_ALIAS_CONSENT_VERSION,
-			requireConsentBeforeMailbox: true
+			requireConsentBeforeMailbox: true,
+			createOwnershipLink: true
 		});
 	}
 }

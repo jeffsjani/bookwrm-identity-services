@@ -58,8 +58,16 @@ async function requireStagingAccountLink(db, input) {
 		JOIN identity_subjects s ON s.id=l.identity_subject_id
 		WHERE l.application_id=$1 AND l.external_account_id=$2 AND l.identity_subject_id=$3
 			AND l.status='active' AND s.oidc_subject=$4 AND s.status='ACTIVE'
-			AND s.primary_provider='HAPI_EMAIL' AND s.email_verified IS TRUE AND s.email=s.primary_provider_subject`,
-	[input.applicationId, input.base44UserId, input.identitySubjectId, input.oidcSubject]);
+			AND s.primary_provider='HAPI_EMAIL' AND s.email_verified IS TRUE AND s.email=s.primary_provider_subject
+			AND EXISTS (SELECT 1 FROM staging_alias_challenges ch
+				JOIN application_verified_email_bindings b ON b.account_link_id=l.id
+					AND b.base44_attestation_id=ch.attestation_id::text AND b.hapi_verification_id=ch.verification_id
+				JOIN application_account_link_audit au ON au.id=l.id AND au.authority='APPLICATION_OWNERSHIP_PROOF'
+					AND au.client_id=$5 AND au.request_id='b53b:' || ch.challenge_hash AND au.result='created'
+				WHERE ch.account_link_id=l.id AND ch.identity_subject_id=l.identity_subject_id
+					AND ch.application_id=l.application_id AND ch.tenant_id=$6 AND ch.client_id=$5
+					AND ch.external_account_id=l.external_account_id AND ch.consumed_at IS NOT NULL)`,
+	[input.applicationId, input.base44UserId, input.identitySubjectId, input.oidcSubject, STAGING_SSO_CLIENT_ID, input.tenantId]);
 	if (result.rows.length !== 1) throw new ProvisioningError("approved active staging account link is required before activation");
 }
 
