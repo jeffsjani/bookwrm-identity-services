@@ -31,7 +31,7 @@ export type StagingChallengeTable = "local_staging_alias_challenges" | "staging_
 const challengeTables = new Set<StagingChallengeTable>(["local_staging_alias_challenges", "staging_alias_challenges"]);
 
 export type StagingEnrollmentDeniedCode = "context_denied" | "challenge_denied" | "attestation_mismatch" |
-	"consent_required" | "mailbox_verification_required" | "attestation_replayed";
+	"consent_required" | "mailbox_verification_required" | "attestation_replayed" | "alias_already_active";
 
 export class StagingEnrollmentDenied extends Error {
 	constructor(readonly code: StagingEnrollmentDeniedCode) {
@@ -45,6 +45,7 @@ export type StagingEnrollmentOptions = {
 	consentVersion: string;
 	requireConsentBeforeMailbox?: boolean;
 	createOwnershipLink?: boolean;
+	verifiedAliasValiditySeconds?: number;
 };
 
 function challengeHash(challenge: string): string {
@@ -155,7 +156,8 @@ export class StagingAliasEnrollmentCore {
 
 	async activate(context: AuthenticatedStagingContext, challenge: string, consent?: StagingConsent): Promise<string> {
 		return withPostgresTransaction(async client => {
-			const pending = await this.lockChallenge(client, context, challenge);
+			const validity = this.options.verifiedAliasValiditySeconds;
+			const pending = await this.lockChallenge(client, context, challenge, validity !== undefined);
 			this.requireConsent(consent);
 			if (!pending.verification_id) throw new StagingEnrollmentDenied("mailbox_verification_required");
 			const consumed = await client.query(`UPDATE verification_challenges SET status='CONSUMED',
@@ -186,6 +188,18 @@ export class StagingAliasEnrollmentCore {
 				VALUES ($1,$2,$3,$4,NOW(),NOW())`, [pending.verification_id, context.sessionId,
 				context.identitySubjectId, context.clientId]);
 
+			if (validity !== undefined && pending.account_link_id) {
+				await client.query(`UPDATE application_verified_email_bindings
+					SET status='REVOKED', revoked_at=statement_timestamp(), revocation_reason='staging_binding_expired',
+						updated_at=statement_timestamp()
+					WHERE account_link_id=$1 AND client_id=$2 AND status='ACTIVE' AND expires_at <= statement_timestamp()`,
+				[pending.account_link_id, context.clientId]);
+				const active = await client.query(`SELECT 1 FROM application_verified_email_bindings
+					WHERE account_link_id=$1 AND client_id=$2 AND status='ACTIVE'`,
+				[pending.account_link_id, context.clientId]);
+				if (active.rows.length) throw new StagingEnrollmentDenied("alias_already_active");
+			}
+
 			// B5.2A's unique attestation ID is the durable jti replay record, even after revocation.
 			const id = randomUUID();
 			const consumedChallenge = await client.query(`UPDATE ${this.table} SET consumed_at=NOW()
@@ -199,10 +213,11 @@ export class StagingAliasEnrollmentCore {
 				consented_session_id, consent_version, consented_at, expires_at, status, created_at, updated_at
 			) SELECT $2, identity_subject_id, oidc_subject, tenant_id, application_id, client_id, account_link_id,
 				external_account_id, email, TRUE, email, attestation_id::text, attested_at, attestation_expires_at,
-				verification_id, NOW(), session_id, $3, NOW(), attestation_expires_at, 'ACTIVE', NOW(), NOW()
+				verification_id, NOW(), session_id, $3, NOW(),
+				COALESCE(NOW() + $4::integer * INTERVAL '1 second', attestation_expires_at), 'ACTIVE', NOW(), NOW()
 			FROM ${this.table} WHERE challenge_hash=$1
 			ON CONFLICT (base44_attestation_id) DO NOTHING RETURNING id`,
-			[pending.challenge_hash, id, consent.version]);
+			[pending.challenge_hash, id, consent.version, validity ?? null]);
 			if (!binding.rows.length) throw new StagingEnrollmentDenied("attestation_replayed");
 			return id;
 		}, this.pool);
@@ -220,7 +235,8 @@ export class StagingAliasEnrollmentCore {
 			context.applicationId, context.tenantId, context.clientId];
 	}
 
-	private async lockActiveContext(client: PostgresClient, context: AuthenticatedStagingContext): Promise<string | null> {
+	private async lockActiveContext(client: PostgresClient, context: AuthenticatedStagingContext,
+		lockBindingWrite = false): Promise<string | null> {
 		const approved = this.approval;
 		if (context.identitySubjectId !== approved.identitySubjectId || context.oidcSubject !== approved.oidcSubject ||
 			context.applicationId !== approved.applicationId || context.tenantId !== approved.tenantId ||
@@ -240,9 +256,11 @@ export class StagingAliasEnrollmentCore {
 				AND a.status='active' AND t.status='active'
 			FOR SHARE OF h,s,c,a,t`, [...this.contextValues(context), this.options.createOwnershipLink === true]);
 		if (!result.rows[0]) throw new StagingEnrollmentDenied("context_denied");
+		// Serialize replacement on the existing link before locking the challenge.
 		const links = await client.query<{ id: string; identity_subject_id: string; external_account_id: string; status: string }>(
 			`SELECT id, identity_subject_id, external_account_id, status FROM application_account_links
-			WHERE application_id=$1 AND (identity_subject_id=$2 OR external_account_id=$3) FOR SHARE`,
+			WHERE application_id=$1 AND (identity_subject_id=$2 OR external_account_id=$3)
+			${lockBindingWrite ? "FOR NO KEY UPDATE" : "FOR SHARE"}`,
 		[context.applicationId, context.identitySubjectId, approved.externalAccountId]);
 		if (!links.rows.length && this.options.createOwnershipLink) return null;
 		if (links.rows.length !== 1 || links.rows[0].identity_subject_id !== context.identitySubjectId ||
@@ -252,9 +270,10 @@ export class StagingAliasEnrollmentCore {
 		return links.rows[0].id;
 	}
 
-	private async lockChallenge(client: PostgresClient, context: AuthenticatedStagingContext, challenge: string): Promise<Challenge> {
+	private async lockChallenge(client: PostgresClient, context: AuthenticatedStagingContext, challenge: string,
+		lockBindingWrite = false): Promise<Challenge> {
 		const hash = challengeHash(challenge);
-		const linkId = await this.lockActiveContext(client, context);
+		const linkId = await this.lockActiveContext(client, context, lockBindingWrite);
 		const result = await client.query<Challenge>(`SELECT challenge_hash, attestation_id, verification_id, account_link_id
 			FROM ${this.table} WHERE challenge_hash=$1 AND session_id=$2 AND identity_subject_id=$3
 				AND oidc_subject=$4 AND application_id=$5 AND tenant_id=$6 AND client_id=$7 AND account_link_id IS NOT DISTINCT FROM $8

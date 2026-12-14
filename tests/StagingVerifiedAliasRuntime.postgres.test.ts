@@ -17,6 +17,7 @@ import { PostgresTenantRepository } from "../src/identity/PostgresTenantReposito
 import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
 import { PostgresHapiSessionRepository } from "../src/identity/sessions/PostgresHapiSessionRepository.js";
 import { StagingAliasEnrollment } from "../src/identity/verifiedAlias/StagingAliasEnrollment.js";
+import { StagingAliasEnrollmentCore } from "../src/identity/verifiedAlias/StagingAliasEnrollmentCore.js";
 import {
 	applyStagingAliasMigration,
 	StagingAliasDatabaseRefused,
@@ -387,6 +388,10 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 			expect((await post(auth, "/email/verify", { challenge, code: lastCode(), consent: consent() })).json()).toEqual({ verified: true });
 			const activated = await post(auth, "/activate", { challenge, consent: consent() });
 			expect(activated.statusCode, activated.body).toBe(200);
+			expect((await pool.query(`SELECT EXTRACT(EPOCH FROM expires_at - consented_at)::int AS seconds,
+				expires_at > base44_attestation_valid_until AS outlives_proof
+				FROM application_verified_email_bindings WHERE identity_subject_id=$1`, [subjectId])).rows)
+				.toEqual([{ seconds: 900, outlives_proof: true }]);
 			const ownership = await pool.query(`SELECT l.external_account_id,l.identity_subject_id,a.authority,a.result
 				FROM application_account_links l JOIN application_account_link_audit a ON a.id=l.id WHERE l.application_id=$1`,
 			[applicationId]);
@@ -428,6 +433,74 @@ describe.skipIf(!databaseUrl)("B5.3A staging runtime on disposable PostgreSQL", 
 			lookup.mockRestore();
 			await rp.close();
 		}
+	});
+
+	it("requires a fresh proof and consent to replace an expired binding, preserving the original evidence", async () => {
+		const identitySubjectId = randomUUID();
+		const sub = randomUUID();
+		const email = `${identitySubjectId}@hapi.test`;
+		const account = `synthetic-${identitySubjectId}`;
+		await pool.query(`INSERT INTO identity_subjects (id,oidc_subject,primary_provider,primary_provider_subject,email,
+			email_verified,status,created_at,updated_at) VALUES ($1,$2,'HAPI_EMAIL',$3,$3,TRUE,'ACTIVE',NOW(),NOW())`,
+		[identitySubjectId, sub, email]);
+		const established = await sessions().establishSession({ identitySubjectId, authenticationMethod: "HAPI_EMAIL",
+			clientId: "eliteplus-staging-sso" });
+		const approval = { ...config.approval, identitySubjectId, oidcSubject: sub, externalAccountId: account, email };
+		const context = { ...approval, sessionId: established.session.id };
+		const freshConsent = consent({ email });
+		const verification = new EmailVerificationService(new PostgresVerificationChallengeRepository(pool), mailbox,
+			new VerificationSecrets(randomBytes(32).toString("hex")), defaultVerificationPolicy);
+		const initial = new StagingAliasEnrollmentCore(pool, verification, approval, {
+			table: "staging_alias_challenges", clientId: "eliteplus-staging-sso", consentVersion: STAGING_ALIAS_CONSENT_VERSION,
+			createOwnershipLink: true, requireConsentBeforeMailbox: true, verifiedAliasValiditySeconds: 1
+		});
+		const renewal = new StagingAliasEnrollment(pool, verification, { ...config, approval });
+		async function prove(service: StagingAliasEnrollmentCore) {
+			const challenge = await service.issueChallenge(context);
+			await service.beginMailboxVerification(context, signedToken(challenge, { sub: account, email }), freshConsent);
+			await service.verifyMailbox(context, challenge, lastCode(), freshConsent);
+			return challenge;
+		}
+
+		const late = await prove(initial);
+		await pool.query(`UPDATE staging_alias_challenges SET attestation_expires_at=NOW()-INTERVAL '1 second'
+			WHERE identity_subject_id=$1`, [identitySubjectId]);
+		await expect(initial.activate(context, late, freshConsent)).rejects.toMatchObject({ code: "challenge_denied" });
+		expect((await pool.query("SELECT id FROM application_account_links WHERE identity_subject_id=$1",
+			[identitySubjectId])).rowCount).toBe(0);
+
+		const originalChallenge = await prove(initial);
+		const original = await initial.activate(context, originalChallenge, freshConsent);
+		await pool.query("SELECT pg_sleep(1.05)");
+		await expect(renewal.claimResolver().resolve(context)).rejects.toThrow("production_alias_claim_denied");
+
+		await pool.query("UPDATE oidc_clients SET status='suspended' WHERE client_id=$1", [context.clientId]);
+		const input = { ...seedInput(), identitySubjectId, oidcSubject: sub, base44UserId: account };
+		await expect(activateStagingSsoClient(pool, input)).rejects.toThrow(/account link is required/);
+		await expect(renewal.activate(context, originalChallenge, freshConsent)).rejects.toMatchObject({ code: "challenge_denied" });
+
+		const challenge = await prove(renewal);
+		await expect(renewal.activate(context, challenge, consent({ email, accepted: false })))
+			.rejects.toMatchObject({ code: "consent_required" });
+		const secondChallenge = await prove(renewal);
+		const results = await Promise.allSettled([renewal.activate(context, challenge, freshConsent),
+			renewal.activate(context, secondChallenge, freshConsent)]);
+		expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+		expect(results.find(result => result.status === "rejected"))
+			.toMatchObject({ reason: { code: "alias_already_active" } });
+		expect((await pool.query(`SELECT id, status, revocation_reason FROM application_verified_email_bindings
+			WHERE identity_subject_id=$1 ORDER BY created_at`, [identitySubjectId])).rows).toEqual([
+			{ id: original, status: "REVOKED", revocation_reason: "staging_binding_expired" },
+			{ id: expect.any(String), status: "ACTIVE", revocation_reason: null }
+		]);
+		expect((await pool.query(`SELECT event_type FROM application_verified_email_audit
+			WHERE binding_id=$1 ORDER BY occurred_at`, [original])).rows)
+			.toEqual([{ event_type: "ACTIVATED" }, { event_type: "REVOKED" }]);
+		expect((await pool.query("SELECT id FROM application_account_links WHERE identity_subject_id=$1",
+			[identitySubjectId])).rowCount).toBe(1);
+		await expect(renewal.claimResolver().resolve(context)).rejects.toThrow("production_alias_claim_denied");
+		await expect(activateStagingSsoClient(pool, input)).resolves.toMatchObject({ action: "activated" });
+		await expect(renewal.claimResolver().resolve(context)).resolves.toEqual({ email, emailVerified: true });
 	});
 
 	it.each(["user", "admin"])("links an exactly approved synthetic %s account only after proof and OTP", async role => {

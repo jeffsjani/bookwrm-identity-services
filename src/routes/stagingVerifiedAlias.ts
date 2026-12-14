@@ -46,7 +46,7 @@ function cookie(request: FastifyRequest, name: string): string | undefined {
 
 const deniedStatus: Record<StagingEnrollmentDenied["code"], number> = {
 	context_denied: 403, attestation_mismatch: 403, attestation_replayed: 409,
-	challenge_denied: 400, consent_required: 400, mailbox_verification_required: 400
+	challenge_denied: 400, 	consent_required: 400, mailbox_verification_required: 400, alias_already_active: 409
 };
 
 function sendFailure(reply: FastifyReply, error: unknown) {

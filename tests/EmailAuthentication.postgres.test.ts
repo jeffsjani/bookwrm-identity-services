@@ -398,14 +398,14 @@ describe.skipIf(!databaseUrl)("H4 isolated PostgreSQL identity resolution and si
 		expect((await pool.query("SELECT * FROM email_authentication_results WHERE verification_challenge_id=$1", [flow.challengeId])).rows).toHaveLength(0);
 	});
 	it("migrates an existing H2 purpose constraint without changing registration evidence and is repeatable", async () => {
-		// Exercise the upgrade in a separate schema containing no AUTHENTICATION rows.
+		// Recreate the legacy H2 constraint before AUTHENTICATION and SANDBOX_ALIAS were added.
 		const migrationSchema = schema + "_migration";
 		await admin.query(`CREATE SCHEMA ${migrationSchema}`);
 		const isolated = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${migrationSchema}` });
 		try {
 			await isolated.query(readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8"));
 			await isolated.query(readFileSync(new URL("../src/email/schema.sql", import.meta.url), "utf8")
-				.split("-- Expand only")[0].replaceAll(", 'AUTHENTICATION'", ""));
+				.split("-- Expand only")[0].replace(", 'AUTHENTICATION', 'SANDBOX_ALIAS'", ""));
 			const upgraded = new PostgresVerificationChallengeRepository(isolated);
 			await isolated.query("INSERT INTO tenants VALUES ($1,'Migration',$2,'active',NOW(),NOW())", [tenantId, migrationSchema]);
 			await isolated.query("INSERT INTO applications (id,tenant_id,name,slug,status,created_at,updated_at,application_key) VALUES ($1::uuid,$2,'Migration','migration','active',NOW(),NOW(),$1::text)", [applicationId, tenantId]);
@@ -417,6 +417,7 @@ describe.skipIf(!databaseUrl)("H4 isolated PostgreSQL identity resolution and si
 			await upgraded.ensureSchema();
 			const constraint = (await isolated.query("SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verification_challenges'::regclass AND conname='verification_challenges_purpose_check'")).rows[0].definition;
 			expect(constraint).toContain("AUTHENTICATION");
+			expect(constraint).toContain("SANDBOX_ALIAS");
 			expect(await upgraded.findById(flow.challengeId)).toEqual(old);
 			await expect(legacyH2.start(context, `${randomUUID()}@example.com`, "AUTHENTICATION")).resolves.toBeDefined();
 			const poolOverride = vi.spyOn(postgresInfrastructure, "getPostgresPool").mockReturnValue(isolated);
