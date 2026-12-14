@@ -18,7 +18,7 @@ import { registerIdentityAccountLinkRoutes } from "./routes/identityAccountLink.
 import { registerAccountAuthenticationMethodRoutes } from "./routes/accountAuthenticationMethods.js";
 import { registerMemberPortal } from "./routes/memberPortal.js";
 import { registerAuthenticatorStatusRoutes } from "./routes/authenticatorStatus.js";
-import { ensureIdentitySchema } from "./identity/infrastructure/PostgresInfrastructure.js";
+import { ensureIdentitySchema, getPostgresPool } from "./identity/infrastructure/PostgresInfrastructure.js";
 import { ensureBookwrmApplicationSeed } from "./adapters/base44/Base44ApplicationSeed.js";
 import { rotateStagingWebSecretAtBoot } from "./identity/StagingWebSecretRotation.js";
 import { registerStagingConsoleCallbackAtBoot } from "./identity/StagingConsoleClientRegistration.js";
@@ -32,6 +32,8 @@ import { configureFaceSetupCeremony } from "./authenticators/FaceSetupCompositio
 import { configureElitePlusOwnershipProof } from "./identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { ProductionAliasClaimResolver } from "./identity/verifiedAlias/ProductionAliasClaimResolver.js";
 import { PostgresProductionAliasRepository } from "./identity/verifiedAlias/PostgresProductionAliasRepository.js";
+import { stagingAliasRuntimeConfiguration } from "./identity/verifiedAlias/StagingAliasRuntimeConfiguration.js";
+import { verifyStagingAliasDatabase } from "./identity/verifiedAlias/StagingAliasMigration.js";
 import { registerCorsPolicy } from "./security/CorsPolicy.js";
 import { enforceDeploymentIssuerPin, HAPI_PRODUCTION_ISSUER } from "./config/IssuerPolicy.js";
 import { registerStagingTestConsole, STAGING_ISSUER } from "./oidc/StagingTestConsole.js";
@@ -54,6 +56,13 @@ configuration.validatePrivateIdConfiguration();
 // issuers (staging/canonical HAPI services) require an exact single-issuer OIDC_ALLOWED_ISSUERS
 // pin and an explicit CORS_TRUSTED_ORIGINS allowlist; the default Bookwrm issuer is unchanged.
 const issuer = enforceDeploymentIssuerPin();
+const stagingAliasConfiguration = stagingAliasRuntimeConfiguration(process.env);
+if (stagingAliasConfiguration) {
+		if (configuration.getIdentityRegistryDriver() !== "postgres") {
+				throw new Error("B5.3A staging alias requires the PostgreSQL identity registry");
+		}
+		await verifyStagingAliasDatabase(getPostgresPool(), stagingAliasConfiguration);
+}
 
 // The isolated HAPI production issuer must not serve with an incomplete database.
 const isHapiProductionIssuer = issuer === HAPI_PRODUCTION_ISSUER;
@@ -161,6 +170,7 @@ if (emailAuthentication) oidcService.configureEmailAuthentication(emailAuthentic
 if (emailAuthentication?.sandboxEmailAliasResolver) {
 	 oidcService.configureSandboxVerifiedEmailAliasResolver(emailAuthentication.sandboxEmailAliasResolver);
 }
+if (emailAuthentication?.stagingAlias) oidcService.configureStagingAlias(emailAuthentication.stagingAlias);
 await configureFaceSetupCeremony(app, faceEnrollment, emailAuthentication);
 await oidcService.registerEndpoints(app);
 await registerStagingTestConsole(app, { issuer, env: process.env });

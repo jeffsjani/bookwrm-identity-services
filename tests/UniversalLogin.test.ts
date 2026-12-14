@@ -51,6 +51,8 @@ import { ELITEPLUS_CLIENT_ID } from "../src/identity/ownershipProof/ElitePlusOwn
 import { SANDBOX_CLIENT_ID } from "../src/identity/SandboxLease.js";
 import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionService } from "../src/identity/sessions/HapiSessionService.js";
 import { InMemoryHapiSessionRepository } from "../src/identity/sessions/InMemoryHapiSessionRepository.js";
+import { ProductionAliasClaimDenied, type ProductionAliasClaimResolver } from "../src/identity/verifiedAlias/ProductionAliasClaimResolver.js";
+import { STAGING_ALIAS_CLIENT_ID } from "../src/identity/verifiedAlias/VerifiedAliasGrants.js";
 import type { AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
@@ -1041,6 +1043,44 @@ describe("H6 Universal Login", () => {
 			}
 		}
 	);
+
+	it("B5.3A: routes only the approved staging subject without an alias to enrollment, never issuing a code", async () => {
+		setFlag(true);
+		const redirectUri = "https://app.base44.com/api/apps/6b1ebbd6a9e20dade5224901/auth/sso/callback";
+		for (const scenario of ["approved", "other-subject", "no-entry"] as const) {
+			const sessions = new InMemoryHapiSessionRepository();
+			const f = await emailFixture({ clientId: STAGING_ALIAS_CLIENT_ID, redirectUri,
+				sessionService: new HapiSessionService(sessions) });
+			const claimResolver = { resolve: vi.fn(async () => { throw new ProductionAliasClaimDenied(); }) };
+			f.oidc.configureStagingAlias({ claimResolver: claimResolver as unknown as ProductionAliasClaimResolver,
+				...(scenario === "no-entry" ? {} : { enrollmentEntry: {
+					identitySubjectId: scenario === "approved" ? f.subject.id : randomUUID(),
+					oidcSubject: f.subject.oidcSubject, path: "/account/staging-verified-alias" } }) });
+			try {
+				const interaction = await beginInteraction(f, `b53a-${scenario}-${randomUUID()}`,
+					{ client_id: STAGING_ALIAS_CLIENT_ID, redirect_uri: redirectUri });
+				expect(interaction.chooser.body).not.toContain("passkey");
+				expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
+				const completed = await submitCode(f, interaction, f.delivery.messages[0].code);
+				const cookies = setCookies(completed);
+				expect(String(completed.headers.location ?? "")).not.toContain("code=");
+				expect(claimResolver.resolve).toHaveBeenCalledTimes(1);
+				if (scenario === "approved") {
+					expect(completed.statusCode).toBe(303);
+					expect(completed.headers.location).toBe("/account/staging-verified-alias");
+					expect(cookies.some(cookie => cookie.startsWith(`${HAPI_SESSION_COOKIE}=`))).toBe(true);
+					expect(cookies.some(cookie => cookie.startsWith(`${HAPI_CSRF_COOKIE}=`))).toBe(true);
+				} else {
+					expect(completed.statusCode).toBe(401);
+					expect(cookies.some(cookie => cookie.startsWith(`${HAPI_SESSION_COOKIE}=`))).toBe(false);
+				}
+				expect(f.created).toEqual([]);
+			} finally {
+				f.lookup.mockRestore();
+				await f.app.close();
+			}
+		}
+	});
 
 	it("PKCE is preserved: a wrong code_verifier cannot redeem the Universal Login code", async () => {
 		setFlag(true);

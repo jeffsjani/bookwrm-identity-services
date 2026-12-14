@@ -5,8 +5,12 @@ import {
 	InvalidProductionAliasConfiguration,
 	LOCAL_STAGING_ALIAS_CLIENT_ID,
 	PRODUCTION_ALIAS_CLIENT_ID,
+	STAGING_ALIAS_CLIENT_ID,
 	type ProductionAliasGrant
 } from "./VerifiedAliasGrants.js";
+
+export type AliasResolverClientId =
+	typeof PRODUCTION_ALIAS_CLIENT_ID | typeof LOCAL_STAGING_ALIAS_CLIENT_ID | typeof STAGING_ALIAS_CLIENT_ID;
 
 export type ProductionAliasLookup = {
 	oidcSubject: string;
@@ -47,7 +51,7 @@ export class ProductionAliasClaimResolver {
 	constructor(
 		private readonly repository: ProductionAliasRepository,
 		private readonly policy: ProductionAliasPolicy = defaultPolicy,
-		private readonly clientId: typeof PRODUCTION_ALIAS_CLIENT_ID | typeof LOCAL_STAGING_ALIAS_CLIENT_ID = PRODUCTION_ALIAS_CLIENT_ID
+		private readonly clientId: AliasResolverClientId = PRODUCTION_ALIAS_CLIENT_ID
 	) {}
 
 	async resolve(context: ProductionAliasLookup): Promise<VerifiedProductionAlias> {

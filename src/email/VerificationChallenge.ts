@@ -1,5 +1,5 @@
 export const verificationPurposes = ["REGISTRATION", "INVITATION", "RECOVERY", "EMAIL_CHANGE", "AUTHENTICATION", "SANDBOX_ALIAS"] as const;
-// PRODUCTION_ALIAS is used by the local staging integration only; it is not accepted by the public API or live schema.
+// PRODUCTION_ALIAS is used only by the local B5.2C integration and the staging-only B5.3A migration; the public API and live schema never accept it.
 export type VerificationPurpose = typeof verificationPurposes[number] | "PRODUCTION_ALIAS";
 export type VerificationStatus = "PENDING" | "VERIFIED" | "EXPIRED" | "LOCKED" | "CONSUMED";
 

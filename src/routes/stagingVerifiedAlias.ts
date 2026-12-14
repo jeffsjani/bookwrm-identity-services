@@ -1,0 +1,277 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { VerificationError } from "../email/VerificationChallenge.js";
+import { resolveH1ClientAuthority, type H1ClientAuthority } from "../identity/H1ClientAuthority.js";
+import type { IdentityRegistry } from "../identity/IdentityRegistry.js";
+import {
+	HAPI_CSRF_COOKIE,
+	HAPI_SESSION_COOKIE,
+	HapiSessionError,
+	type HapiSessionService
+} from "../identity/sessions/HapiSessionService.js";
+import type { HapiSession } from "../models/HapiSession.js";
+import { stagingChallengeFormat, StagingAttestationDenied } from "../identity/verifiedAlias/Base44StagingAttestation.js";
+import {
+	StagingEnrollmentDenied,
+	type AuthenticatedStagingContext,
+	type StagingAliasEnrollmentCore,
+	type StagingApproval
+} from "../identity/verifiedAlias/StagingAliasEnrollmentCore.js";
+import { STAGING_ALIAS_ENROLLMENT_PATH } from "../identity/verifiedAlias/StagingAliasRuntimeConfiguration.js";
+import { escapeHtml, renderHapiPage } from "../presentation/HapiPagePresentation.js";
+import { HAPI_CSRF_HEADER, RECENT_AUTHENTICATION_MAX_AGE_MS } from "./accountAuthenticationMethods.js";
+
+const challenge = z.string().regex(stagingChallengeFormat);
+const consent = z.object({ accepted: z.literal(true), email: z.string().max(254), version: z.string().max(64) }).strict();
+const emptyBody = z.object({}).strict();
+const attestationBody = z.object({ challenge, attestation: z.string().min(1).max(4096), consent }).strict();
+const verifyBody = z.object({ challenge, code: z.string().regex(/^\d{6,9}$/), consent }).strict();
+const activateBody = z.object({ challenge, consent }).strict();
+
+export type StagingVerifiedAliasRouteDependencies = {
+	sessions: Pick<HapiSessionService, "resolveSession" | "verifyCsrfToken" | "isRecentlyAuthenticated">;
+	authority: H1ClientAuthority;
+	enrollment: Pick<StagingAliasEnrollmentCore, "issueChallenge" | "beginMailboxVerification" | "verifyMailbox" |
+		"activate" | "hasActiveAlias" | "approvedEmail" | "consentVersion">;
+	approval: Readonly<StagingApproval>;
+	subjects: Pick<IdentityRegistry, "findById">;
+	issuer: string;
+	enabled: () => boolean;
+};
+
+function cookie(request: FastifyRequest, name: string): string | undefined {
+	return request.headers.cookie?.split(";").map(value => value.trim())
+		.find(value => value.startsWith(`${name}=`))?.slice(name.length + 1) || undefined;
+}
+
+const deniedStatus: Record<StagingEnrollmentDenied["code"], number> = {
+	context_denied: 403, attestation_mismatch: 403, attestation_replayed: 409,
+	challenge_denied: 400, consent_required: 400, mailbox_verification_required: 400
+};
+
+function sendFailure(reply: FastifyReply, error: unknown) {
+	if (error instanceof StagingEnrollmentDenied) return reply.code(deniedStatus[error.code]).send({ error: error.code });
+	if (error instanceof StagingAttestationDenied) return reply.code(400).send({ error: "attestation_rejected", reason: error.code });
+	if (error instanceof VerificationError) {
+		return reply.code(error.statusCode >= 500 ? 503 : error.statusCode).send({ error: "verification_rejected" });
+	}
+	throw error;
+}
+
+function pageScript(csrf: string, consentVersion: string, email: string): string {
+	const literal = (value: string) => JSON.stringify(value).replace(/</g, "\\u003c");
+	return `(() => {
+	const prefix = ${literal(STAGING_ALIAS_ENROLLMENT_PATH)};
+	const csrf = ${literal(csrf)};
+	const consentVersion = ${literal(consentVersion)};
+	const email = ${literal(email)};
+	const $ = id => document.getElementById(id);
+	let challenge = null;
+	function show(text, isError = false) {
+		$("flow-status").textContent = text;
+		$("flow-status").classList.toggle("error", isError);
+		$("flow-status").classList.toggle("notice", !isError);
+	}
+	async function post(path, body) {
+		const response = await fetch(prefix + path, { method: "POST", credentials: "same-origin",
+			headers: { "content-type": "application/json", ${literal(HAPI_CSRF_HEADER)}: csrf }, body: JSON.stringify(body) });
+		let result = {};
+		try { result = await response.json(); } catch { /* keep browser errors generic */ }
+		if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "request_failed");
+		return result;
+	}
+	const consentBody = () => ({ accepted: $("alias-consent").checked === true, email, version: consentVersion });
+	$("issue-challenge").addEventListener("click", async () => {
+		try {
+			const issued = await post("/challenges", {});
+			challenge = issued.challenge;
+			$("challenge-value").value = challenge;
+			$("attestation-stage").hidden = false;
+			show("Sign this challenge in Elite+ HAPI SSO Staging within two minutes, then paste the signed attestation.");
+		} catch (error) { show("Could not issue a challenge: " + error.message, true); }
+	});
+	$("submit-attestation").addEventListener("click", async () => {
+		try {
+			await post("/attestation", { challenge, attestation: $("attestation-value").value.trim(), consent: consentBody() });
+			$("attestation-value").value = "";
+			$("verify-stage").hidden = false;
+			show("HAPI sent a verification code to the Base44 account email.");
+		} catch (error) { show("Attestation rejected: " + error.message, true); }
+	});
+	$("verify-form").addEventListener("submit", async event => {
+		event.preventDefault();
+		try {
+			await post("/email/verify", { challenge, code: $("alias-code").value.trim(), consent: consentBody() });
+			await post("/activate", { challenge, consent: consentBody() });
+			$("verify-stage").hidden = true;
+			$("attestation-stage").hidden = true;
+			show("Verified email activated. Return to Elite+ HAPI SSO Staging and sign in with HAPI ID again.");
+		} catch (error) { show("Verification failed: " + error.message, true); }
+	});
+})();`;
+}
+
+function renderPage(input: { primaryEmail: string; aliasEmail: string; active: boolean; csrf: string; consentVersion: string }) {
+	return renderHapiPage({
+		title: "Verify Elite+ staging email | HAPI ID",
+		heading: "Verify your Elite+ staging email",
+		universal: true,
+		connectSelf: true,
+		script: pageScript(input.csrf, input.consentVersion, input.aliasEmail),
+		body: `<p>HAPI ID account: <strong>${escapeHtml(input.primaryEmail)}</strong></p>
+<p>Elite+ staging account email: <strong>${escapeHtml(input.aliasEmail)}</strong></p>
+<p id="alias-state">${input.active ? "A verified Elite+ staging email is already active." : "No verified Elite+ staging email is active yet."}</p>
+<button id="issue-challenge" type="button">Start verification</button>
+<div id="attestation-stage" hidden><label for="challenge-value">HAPI challenge (single use, two minutes)</label>
+<input id="challenge-value" type="text" readonly autocomplete="off" spellcheck="false">
+<label for="attestation-value">Signed Elite+ staging attestation</label>
+<textarea id="attestation-value" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+<label><input id="alias-consent" type="checkbox"> I consent to HAPI ID sharing the verified email ${escapeHtml(input.aliasEmail)} with Elite+ HAPI SSO Staging. My HAPI ID and primary email do not change.</label>
+<button id="submit-attestation" type="button">Verify attestation and send code</button></div>
+<div id="verify-stage" hidden><form id="verify-form">
+<label for="alias-code">HAPI verification code</label><input id="alias-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required>
+<button type="submit">Verify and activate</button></form></div>
+<p id="flow-status" class="notice" role="status" aria-live="polite"></p>`
+	});
+}
+
+export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
+	dependencies: StagingVerifiedAliasRouteDependencies): Promise<void> {
+	const { sessions, approval } = dependencies;
+	const issuerOrigin = new URL(dependencies.issuer).origin;
+
+	type Authorized = { context: AuthenticatedStagingContext; session: HapiSession; primaryEmail: string };
+	const authenticate = async (request: FastifyRequest, reply: FastifyReply, page: boolean): Promise<Authorized | undefined> => {
+		reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+		const deny = (status: number, error: string) => {
+			if (!page) return reply.code(status).send({ error });
+			const rendered = renderHapiPage({ title: "HAPI ID | Elite+ staging", heading: "Sign in again to continue",
+				body: `<p>${escapeHtml("Return to Elite+ HAPI SSO Staging and sign in with your HAPI ID.")}</p>`, universal: true });
+			return reply.code(status).header("X-Frame-Options", "DENY").header("Content-Security-Policy", rendered.contentSecurityPolicy)
+				.type("text/html; charset=utf-8").send(rendered.html);
+		};
+		if (!dependencies.enabled()) {
+			deny(404, "not_found");
+			return undefined;
+		}
+		if (!page && request.headers.origin !== issuerOrigin) {
+			deny(403, "origin_rejected");
+			return undefined;
+		}
+		const token = cookie(request, HAPI_SESSION_COOKIE);
+		if (!token) {
+			deny(401, "authentication_required");
+			return undefined;
+		}
+		try {
+			const session = await sessions.resolveSession(token);
+			if (session.clientId !== approval.clientId || session.authenticationMethod !== "HAPI_EMAIL" ||
+				session.identitySubjectId !== approval.identitySubjectId) {
+				deny(403, "session_not_authorized");
+				return undefined;
+			}
+			const csrfHeader = request.headers[HAPI_CSRF_HEADER];
+			// State-changing calls accept only the header; the page reads the HttpOnly cookie server-side once.
+			sessions.verifyCsrfToken(session, page ? cookie(request, HAPI_CSRF_COOKIE) ?? "" :
+				typeof csrfHeader === "string" ? csrfHeader : "");
+			if (!sessions.isRecentlyAuthenticated(session, RECENT_AUTHENTICATION_MAX_AGE_MS)) {
+				deny(428, "step_up_required");
+				return undefined;
+			}
+			const subject = await dependencies.subjects.findById(session.identitySubjectId);
+			if (!subject || subject.id !== approval.identitySubjectId || subject.oidcSubject !== approval.oidcSubject ||
+				subject.status !== "ACTIVE" || subject.primaryProvider !== "HAPI_EMAIL" || subject.emailVerified !== true ||
+				!subject.email || subject.email !== subject.primaryProviderSubject) {
+				deny(403, "subject_not_eligible");
+				return undefined;
+			}
+			const registered = await resolveH1ClientAuthority(session.clientId, dependencies.authority);
+			if (registered.clientId !== approval.clientId || registered.context.applicationId !== approval.applicationId ||
+				registered.context.tenantId !== approval.tenantId) {
+				deny(403, "application_not_authorized");
+				return undefined;
+			}
+			return {
+				session, primaryEmail: subject.email,
+				context: { clientId: approval.clientId, applicationId: approval.applicationId, tenantId: approval.tenantId,
+					identitySubjectId: subject.id, oidcSubject: subject.oidcSubject, sessionId: session.id }
+			};
+		} catch (error) {
+			if (error instanceof HapiSessionError) {
+				deny(error.code === "csrf_token_invalid" ? 403 : 401,
+					error.code === "csrf_token_invalid" ? "csrf_invalid" : "authentication_required");
+				return undefined;
+			}
+			if (error instanceof VerificationError) {
+				deny(403, "application_not_authorized");
+				return undefined;
+			}
+			throw error;
+		}
+	};
+	const body = <T>(schema: z.ZodType<T>, request: FastifyRequest, reply: FastifyReply): T | undefined => {
+		const parsed = schema.safeParse(request.body ?? {});
+		if (!parsed.success) {
+			reply.code(400).send({ error: "invalid_request" });
+			return undefined;
+		}
+		return parsed.data;
+	};
+	const prefix = STAGING_ALIAS_ENROLLMENT_PATH;
+	const routeOptions = { bodyLimit: 8192 };
+
+	app.get(prefix, async (request, reply) => {
+		const authorized = await authenticate(request, reply, true);
+		if (!authorized) return reply;
+		const rendered = renderPage({
+			primaryEmail: authorized.primaryEmail,
+			aliasEmail: dependencies.enrollment.approvedEmail,
+			active: await dependencies.enrollment.hasActiveAlias(authorized.context),
+			csrf: cookie(request, HAPI_CSRF_COOKIE)!,
+			consentVersion: dependencies.enrollment.consentVersion
+		});
+		return reply.header("X-Frame-Options", "DENY").header("Content-Security-Policy", rendered.contentSecurityPolicy)
+			.type("text/html; charset=utf-8").send(rendered.html);
+	});
+
+	app.post(`${prefix}/challenges`, routeOptions, async (request, reply) => {
+		const authorized = await authenticate(request, reply, false);
+		if (!authorized || !body(emptyBody, request, reply)) return reply;
+		try {
+			return { challenge: await dependencies.enrollment.issueChallenge(authorized.context), expiresInSeconds: 120 };
+		} catch (error) { return sendFailure(reply, error); }
+	});
+
+	app.post(`${prefix}/attestation`, routeOptions, async (request, reply) => {
+		const authorized = await authenticate(request, reply, false);
+		if (!authorized) return reply;
+		const input = body(attestationBody, request, reply);
+		if (!input) return reply;
+		try {
+			const started = await dependencies.enrollment.beginMailboxVerification(authorized.context, input.attestation, input.consent);
+			return { codeSent: true, email: started.email };
+		} catch (error) { return sendFailure(reply, error); }
+	});
+
+	app.post(`${prefix}/email/verify`, routeOptions, async (request, reply) => {
+		const authorized = await authenticate(request, reply, false);
+		if (!authorized) return reply;
+		const input = body(verifyBody, request, reply);
+		if (!input) return reply;
+		try {
+			await dependencies.enrollment.verifyMailbox(authorized.context, input.challenge, input.code, input.consent);
+			return { verified: true };
+		} catch (error) { return sendFailure(reply, error); }
+	});
+
+	app.post(`${prefix}/activate`, routeOptions, async (request, reply) => {
+		const authorized = await authenticate(request, reply, false);
+		if (!authorized) return reply;
+		const input = body(activateBody, request, reply);
+		if (!input) return reply;
+		try {
+			await dependencies.enrollment.activate(authorized.context, input.challenge, input.consent);
+			return { active: true };
+		} catch (error) { return sendFailure(reply, error); }
+	});
+}

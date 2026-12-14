@@ -104,11 +104,27 @@ import {
 	type ProductionAliasLookup,
 	type VerifiedProductionAlias
 } from "../identity/verifiedAlias/ProductionAliasClaimResolver.js";
-import { LOCAL_STAGING_ALIAS_CLIENT_ID, PRODUCTION_ALIAS_CLIENT_ID } from "../identity/verifiedAlias/VerifiedAliasGrants.js";
+import {
+	LOCAL_STAGING_ALIAS_CLIENT_ID,
+	PRODUCTION_ALIAS_CLIENT_ID,
+	STAGING_ALIAS_CLIENT_ID
+} from "../identity/verifiedAlias/VerifiedAliasGrants.js";
 
 function requiresVerifiedAlias(clientId: string): boolean {
-	return clientId === PRODUCTION_ALIAS_CLIENT_ID || clientId === LOCAL_STAGING_ALIAS_CLIENT_ID;
+	return clientId === PRODUCTION_ALIAS_CLIENT_ID || clientId === LOCAL_STAGING_ALIAS_CLIENT_ID ||
+		clientId === STAGING_ALIAS_CLIENT_ID;
 }
+
+// B5.3A: the staging client never registers HAPI accounts and never offers passkeys mid-login.
+function isStagingAliasClient(clientId: string): boolean {
+	return clientId === STAGING_ALIAS_CLIENT_ID;
+}
+
+export type StagingAliasEnrollmentEntry = {
+	identitySubjectId: string;
+	oidcSubject: string;
+	path: string;
+};
 
 // __Host- prefix: Secure, host-only, Path=/ — the interaction handle cannot be scoped to another domain.
 const UNIVERSAL_LOGIN_COOKIE = "__Host-hapi_login";
@@ -276,6 +292,8 @@ export class OIDCService {
 			Promise<{ email: string; emailVerified: true } | undefined>;
 		private productionAliasClaimResolver?: ProductionAliasClaimResolver;
 		private localStagingAliasClaimResolver?: ProductionAliasClaimResolver;
+		private stagingAliasClaimResolver?: ProductionAliasClaimResolver;
+		private stagingAliasEnrollmentEntry?: StagingAliasEnrollmentEntry;
 		private readonly oidcClients: OIDCClientRepository;
 		private readonly clientAuthority: H1ClientAuthority;
 		private readonly claimsService: ClaimsService;
@@ -345,6 +363,11 @@ export class OIDCService {
 
 		configureLocalStagingAliasClaimResolver(resolver: ProductionAliasClaimResolver): void {
 				this.localStagingAliasClaimResolver = resolver;
+		}
+
+		configureStagingAlias(input: { claimResolver: ProductionAliasClaimResolver; enrollmentEntry?: StagingAliasEnrollmentEntry }): void {
+				this.stagingAliasClaimResolver = input.claimResolver;
+				this.stagingAliasEnrollmentEntry = input.enrollmentEntry;
 		}
 
 		configureElitePlusOwnershipPilot(scope: ElitePlusOwnershipPilotScope): void {
@@ -2164,7 +2187,7 @@ export class OIDCService {
 										authority.context.tenantId, email.data);
 								const started = await this.emailAuthentication!.interactive!.start(authority, email.data,
 										connectingApple(interaction) || interaction.clientId === this.elitePlusOwnershipPilot?.clientId ||
-												interaction.clientId === SANDBOX_CLIENT_ID
+												interaction.clientId === SANDBOX_CLIENT_ID || isStagingAliasClient(interaction.clientId)
 												? { authenticationOnly: true } : undefined);
 								if (!await this.interactions.save(loaded.handle, { ...interaction,
 									email: { challengeId: started.challengeId, mode: started.mode } })) {
@@ -2261,7 +2284,8 @@ export class OIDCService {
 								}
 								const pilot = interaction.clientId === this.elitePlusOwnershipPilot?.clientId
 										? this.elitePlusOwnershipPilot : undefined;
-								if (((pilot || interaction.clientId === SANDBOX_CLIENT_ID) && mode !== "AUTHENTICATION") ||
+								if (((pilot || interaction.clientId === SANDBOX_CLIENT_ID || isStagingAliasClient(interaction.clientId)) &&
+										mode !== "AUTHENTICATION") ||
 										(connectingApple(interaction) && mode === "REGISTRATION")) throw new EmailAuthenticationError();
 								const code = typeof loaded.body.code === "string" && loaded.body.code.length <= 128 ? loaded.body.code.trim() : "";
 								const interactive = this.emailAuthentication!.interactive!;
@@ -2291,7 +2315,8 @@ export class OIDCService {
 								};
 								const linkConflict = () => send(reply, 409, messagePage({ title: "Apple sign-in could not be connected",
 										message: "This sign-in could not be connected to your account. Start again or contact support." }));
-								if (!pilot && interaction.clientId !== SANDBOX_CLIENT_ID && await passkeyOffered(interaction)) {
+								if (!pilot && interaction.clientId !== SANDBOX_CLIENT_ID && !isStagingAliasClient(interaction.clientId) &&
+										await passkeyOffered(interaction)) {
 										const principal = verification.mode === "REGISTRATION" ? verification.principal
 												: await interactive.consumeResult(authority, verification.authenticationResult);
 										const offered = await this.interactions.offerPasskeyEnrollment(loaded.handle, interaction, principal);
@@ -2332,7 +2357,19 @@ export class OIDCService {
 									route: "POST /login/email/code", clientId: interaction.clientId, correlationId,
 									authenticationMethod: "email"
 								});
-								const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
+								let redirect: string;
+								try {
+										redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
+								} catch (error) {
+										const entry = this.stagingAliasEnrollmentEntryFor(interaction.clientId, principal, error);
+										if (!entry) throw error;
+										// No code is issued: the approved subject gets a staging-scoped session to complete enrollment.
+										const enrollmentCookies = await this.maybeEstablishSession(request, principal, interaction.clientId, false, true);
+										if (!enrollmentCookies) return unavailable(reply);
+										logLogin(request, "universal_login_email", consumed, startedAt, false, "staging_alias_enrollment_required", principal.id);
+										reply.header("Set-Cookie", [this.interactionCookie(null), ...enrollmentCookies]);
+										return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer").redirect(entry.path, 303);
+								}
 								const cookies = [this.interactionCookie(null)];
 								const sessionCookie = await this.maybeEstablishSession(request, principal, interaction.clientId);
 								if (sessionCookie) cookies.push(...sessionCookie);
@@ -2779,7 +2816,8 @@ export class OIDCService {
 		private async resolveVerifiedAliasForClient(oidcSubject: string, clientId: string, scope: string,
 				authenticationMethod?: AuthenticatedUser["authenticationMethod"]): Promise<VerifiedProductionAlias> {
 			const resolver = clientId === PRODUCTION_ALIAS_CLIENT_ID ? this.productionAliasClaimResolver :
-				clientId === LOCAL_STAGING_ALIAS_CLIENT_ID ? this.localStagingAliasClaimResolver : undefined;
+				clientId === LOCAL_STAGING_ALIAS_CLIENT_ID ? this.localStagingAliasClaimResolver :
+				clientId === STAGING_ALIAS_CLIENT_ID ? this.stagingAliasClaimResolver : undefined;
 			if (!resolver || authenticationMethod !== "HAPI_EMAIL" || !scope.split(/\s+/).includes("email")) {
 				throw new ProductionAliasClaimDenied();
 			}
@@ -3046,16 +3084,26 @@ export class OIDCService {
 
 		// Use the existing session store for the approved email-only pilot without enabling
 		// session issuance or continuation for other clients.
+		private stagingAliasEnrollmentEntryFor(clientId: string, principal: AuthenticatedUser, error: unknown): StagingAliasEnrollmentEntry | undefined {
+				const entry = this.stagingAliasEnrollmentEntry;
+				if (!entry || !isStagingAliasClient(clientId) || !(error instanceof VerificationError) ||
+						error.code !== "PRODUCTION_ALIAS_REQUIRED" || principal.authenticationMethod !== "HAPI_EMAIL" ||
+						principal.id !== entry.identitySubjectId || principal.sub !== entry.oidcSubject) return undefined;
+				return entry;
+		}
+
 		private async maybeEstablishSession(request: FastifyRequest, principal: AuthenticatedUser,
-				clientId: string, elitePlusPilot = false): Promise<string[] | undefined> {
+				clientId: string, elitePlusPilot = false, stagingAliasEnrollment = false): Promise<string[] | undefined> {
 				const sandboxAliasSession = clientId === SANDBOX_EMAIL_ALIAS_CLIENT_ID &&
 					featureFlags.isSandboxVerifiedEmailAliasEnabled() && principal.authenticationMethod === "HAPI_EMAIL";
-				if ((!elitePlusPilot && !sandboxAliasSession && !featureFlags.isPersistentSessionsEnabled()) ||
+				const stagingAliasSession = stagingAliasEnrollment && isStagingAliasClient(clientId) &&
+					principal.authenticationMethod === "HAPI_EMAIL" && principal.id === this.stagingAliasEnrollmentEntry?.identitySubjectId;
+				if ((!elitePlusPilot && !sandboxAliasSession && !stagingAliasSession && !featureFlags.isPersistentSessionsEnabled()) ||
 						!principal.authenticationMethod || principal.authenticationMethod === "PASSKEY") {
 						return undefined;
 				}
 				try {
-						const supersedes = elitePlusPilot ? undefined : this.readSessionCookie(request);
+						const supersedes = elitePlusPilot || stagingAliasSession ? undefined : this.readSessionCookie(request);
 						const userAgent = request.headers["user-agent"];
 						const established = await this.getSessionService().establishSession({
 								identitySubjectId: principal.id,
@@ -3065,7 +3113,7 @@ export class OIDCService {
 								...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
 								...(supersedes !== undefined ? { supersedesSessionToken: supersedes } : {})
 						});
-						return (elitePlusPilot || sandboxAliasSession || featureFlags.isAccountLinkingApiEnabled())
+						return (elitePlusPilot || sandboxAliasSession || stagingAliasSession || featureFlags.isAccountLinkingApiEnabled())
 								? [established.setCookie, established.csrfCookie] : [established.setCookie];
 				} catch (error) {
 						request.log.error({ event: "HAPI_SESSION_ESTABLISH_FAILED" }, "Failed to establish HAPI session");

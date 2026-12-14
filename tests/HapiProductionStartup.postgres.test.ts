@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { pinnedStagingAttestationThumbprint } from "../src/identity/verifiedAlias/StagingAliasRuntimeConfiguration.js";
 
 // Only point this at a disposable local database.
 const databaseUrl = process.env.HAPI_STARTUP_TEST_DATABASE_URL;
@@ -104,6 +105,36 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				for (const schema of schemas) await admin.query(`DROP SCHEMA ${schema} CASCADE`);
 				await admin.end();
 		});
+
+		it.each([
+				["production issuer", { HAPI_B5_STAGING_ALIAS_ENROLLMENT_ENABLED: "true" }, "OIDC_ISSUER"],
+				["unmarked staging database", {
+						OIDC_ISSUER: "https://id-staging.hapiinc.com",
+						OIDC_ALLOWED_ISSUERS: "https://id-staging.hapiinc.com",
+						CORS_TRUSTED_ORIGINS: "https://id-staging.hapiinc.com",
+						HAPI_B5_STAGING_ALIAS_ENROLLMENT_ENABLED: "true",
+						HAPI_B5_STAGING_CLIENT_ID: "eliteplus-staging-sso",
+						HAPI_B5_STAGING_APPLICATION_ID: randomUUID(),
+						HAPI_B5_STAGING_TENANT_ID: randomUUID(),
+						HAPI_B5_STAGING_IDENTITY_SUBJECT_ID: randomUUID(),
+						HAPI_B5_STAGING_OIDC_SUBJECT: randomUUID(),
+						HAPI_B5_STAGING_BASE44_USER_ID: "synthetic-user",
+						HAPI_B5_STAGING_MAILBOX: "staging@example.test",
+						HAPI_B5_STAGING_ATTESTATION_KID: "stg-es256-ae008f38",
+						HAPI_B5_STAGING_ATTESTATION_JWK_THUMBPRINT: pinnedStagingAttestationThumbprint(),
+						HAPI_B5_STAGING_DATABASE_SYSTEM_IDENTIFIER: "1",
+						HAPI_B5_STAGING_DATABASE_NAME: "synthetic_test",
+						HAPI_B5_STAGING_DATABASE_SCHEMA: "public"
+				}, "staging migration has not been applied"]
+		])("B5.3A rejects %s before schema bootstrap", async (_name, extra, message) => {
+				const { url, pool } = await newSchema();
+				try {
+						const server = start(url, extra);
+						expect(await server.exited).not.toBe(0);
+						expect(server.output()).toContain(message);
+						expect((await pool.query("SELECT to_regclass('identity_subjects') AS name")).rows[0].name).toBeNull();
+				} finally { await pool.end(); }
+		}, 25_000);
 
 		it("initializes a fresh schema before becoming ready and hides both linking APIs", async () => {
 				const { url, pool } = await newSchema();

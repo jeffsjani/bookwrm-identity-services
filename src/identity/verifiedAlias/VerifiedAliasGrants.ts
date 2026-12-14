@@ -2,6 +2,7 @@ import { configuration } from "../../config/ConfigurationService.js";
 
 export const PRODUCTION_ALIAS_CLIENT_ID = "eliteplus-web";
 export const LOCAL_STAGING_ALIAS_CLIENT_ID = "eliteplus-attestation-local";
+export const STAGING_ALIAS_CLIENT_ID = "eliteplus-staging-sso";
 export const PRODUCTION_ALIAS_GRANTS_ENV = "HAPI_PRODUCTION_ALIAS_CLIENT_GRANTS";
 export const PRODUCTION_ALIAS_PILOT_SUBJECTS_ENV = "HAPI_PRODUCTION_ALIAS_PILOT_SUBJECTS";
 

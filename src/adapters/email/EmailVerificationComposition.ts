@@ -33,9 +33,24 @@ import { PostgresSandboxVerifiedEmailRepository } from "../../identity/sandboxVe
 import { SandboxVerifiedEmailService } from "../../identity/sandboxVerifiedEmail/SandboxVerifiedEmailService.js";
 import { SANDBOX_EMAIL_ALIAS_CLIENT_ID } from "../../identity/sandboxVerifiedEmail/SandboxProofContract.js";
 import { registerSandboxVerifiedEmailRoutes } from "../../routes/sandboxVerifiedEmail.js";
+import { registerStagingVerifiedAliasRoutes } from "../../routes/stagingVerifiedAlias.js";
+import {
+	B5_STAGING_ISSUER,
+	STAGING_ALIAS_ENROLLMENT_PATH,
+	stagingAliasRuntimeConfiguration
+} from "../../identity/verifiedAlias/StagingAliasRuntimeConfiguration.js";
+import { verifyStagingAliasDatabase } from "../../identity/verifiedAlias/StagingAliasMigration.js";
+import { StagingAliasEnrollment } from "../../identity/verifiedAlias/StagingAliasEnrollment.js";
+import type { ProductionAliasClaimResolver } from "../../identity/verifiedAlias/ProductionAliasClaimResolver.js";
+import type { StagingAliasEnrollmentEntry } from "../../oidc/OIDCService.js";
 
 export async function configureEmailVerification(app: FastifyInstance, env = process.env): Promise<ConfiguredEmailOIDCHandoff | undefined> {
 	const production = env.OIDC_ISSUER?.trim() === HAPI_PRODUCTION_ISSUER;
+	// B5.3A: parsed first so a staging control under any non-staging issuer refuses to boot.
+	const stagingAlias = stagingAliasRuntimeConfiguration(env);
+	if (stagingAlias && (env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true" || !env.HAPI_EMAIL_PROVIDER)) {
+		throw new Error("B5.3A staging alias requires HAPI email authentication and H2 verification");
+	}
 	if (env.HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED !== undefined &&
 		!["true", "false"].includes(env.HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED)) {
 		throw new Error("HAPI_B4B_SANDBOX_VERIFIED_EMAIL_ENABLED must be true or false");
@@ -108,6 +123,28 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 			sandboxRepository.resolveAliasForOidcSubject(oidcSubject, clientId,
 				expectedBase44AccountId, sandboxService.getAliasEmail());
 	}
+	let stagingAliasIntegration: ConfiguredEmailOIDCHandoff["stagingAlias"];
+	if (stagingAlias) {
+		await verifyStagingAliasDatabase(pool, stagingAlias);
+		const { approval } = stagingAlias;
+		if (stagingAlias.enrollmentEnabled &&
+			!pilotAllowlist.allows(approval.email, { applicationId: approval.applicationId, tenantId: approval.tenantId })) {
+			throw new Error("B5.3A staging mailbox is not permitted by the HAPI email allowlist");
+		}
+		const enrollment = new StagingAliasEnrollment(pool, service, stagingAlias);
+		if (stagingAlias.enrollmentEnabled) {
+			await registerStagingVerifiedAliasRoutes(app, {
+				sessions: new HapiSessionService(), authority, enrollment, approval, subjects: identityRegistry,
+				issuer: B5_STAGING_ISSUER, enabled: () => true
+			});
+		}
+		stagingAliasIntegration = {
+			claimResolver: enrollment.claimResolver(() => stagingAlias.claimsEnabled),
+			...(stagingAlias.enrollmentEnabled ? { enrollmentEntry: {
+				identitySubjectId: approval.identitySubjectId, oidcSubject: approval.oidcSubject, path: STAGING_ALIAS_ENROLLMENT_PATH
+			} } : {})
+		};
+	}
 	const authenticationRepository = new PostgresEmailAuthenticationRepository(pool);
 	await authenticationRepository.ensureSchema();
 	if (env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true") return;
@@ -120,6 +157,7 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 	};
 	return {
 		...(sandboxEmailAliasResolver ? { sandboxEmailAliasResolver } : {}),
+		...(stagingAliasIntegration ? { stagingAlias: stagingAliasIntegration } : {}),
 		async consume(request, result, clientId) {
 			const authorized = await authorizeH1Client(request, authority);
 			if (authorized.clientId !== clientId) throw new EmailAuthenticationError();
@@ -136,6 +174,7 @@ export type ConfiguredEmailOIDCHandoff = EmailOIDCHandoff & {
 	configureRegistration(registration?: RegistrationService): void;
 	sandboxEmailAliasResolver?: (oidcSubject: string, clientId: string) =>
 		Promise<{ email: string; emailVerified: true } | undefined>;
+	stagingAlias?: { claimResolver: ProductionAliasClaimResolver; enrollmentEntry?: StagingAliasEnrollmentEntry };
 };
 
 export type InteractiveEmailRegistration = {

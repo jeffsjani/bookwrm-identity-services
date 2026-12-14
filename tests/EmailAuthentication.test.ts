@@ -178,4 +178,16 @@ describe("H4 HTTP trusted-client boundary", () => {
 		await expect(configureEmailVerification(app, { HAPI_EMAIL_AUTHENTICATION_ENABLED: "invalid" })).rejects.toThrow("must be true or false");
 		await app.close();
 	});
+
+	it("B5.3A: refuses to boot any staging alias control outside the staging issuer or without HAPI email", async () => {
+		const app = Fastify();
+		for (const flag of ["HAPI_B5_STAGING_ALIAS_ENROLLMENT_ENABLED", "HAPI_B5_STAGING_ALIAS_CLAIMS_ENABLED"]) {
+			await expect(configureEmailVerification(app, { OIDC_ISSUER: "https://id.hapiinc.com", [flag]: "true" }))
+				.rejects.toThrow("OIDC_ISSUER");
+			await expect(configureEmailVerification(app, { [flag]: "true" })).rejects.toThrow("OIDC_ISSUER");
+		}
+		await expect(configureEmailVerification(app, { OIDC_ISSUER: "https://id-staging.hapiinc.com",
+			HAPI_B5_STAGING_ALIAS_ENROLLMENT_ENABLED: "true" })).rejects.toThrow("HAPI_B5_STAGING_CLIENT_ID");
+		await app.close();
+	});
 });
