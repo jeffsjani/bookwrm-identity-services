@@ -13,7 +13,8 @@ export class PostgresProductionAliasRepository implements ProductionAliasReposit
 		await this.client.query(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
 	}
 
-	async resolveActiveAlias(context: ProductionAliasLookup): Promise<VerifiedProductionAlias | undefined> {
+	async resolveActiveAlias(context: ProductionAliasLookup,
+		expected?: { externalAccountId: string; email: string }): Promise<VerifiedProductionAlias | undefined> {
 		const result = await this.client.query<AliasRow>(`SELECT b.verified_email
 			FROM application_verified_email_bindings b
 			JOIN application_account_links l ON l.id = b.account_link_id
@@ -27,6 +28,8 @@ export class PostgresProductionAliasRepository implements ProductionAliasReposit
 			JOIN tenants t ON t.id = b.tenant_id
 			WHERE b.hapi_subject = $1 AND b.identity_subject_id = $2 AND b.tenant_id = $3
 				AND b.application_id = $4 AND b.client_id = $5
+				AND ($6::text IS NULL OR b.external_account_id = $6)
+				AND ($7::text IS NULL OR b.verified_email = $7)
 				AND b.status = 'ACTIVE' AND b.expires_at > NOW()
 				AND b.base44_attested_at <= NOW() AND b.hapi_verified_at <= NOW() AND b.consented_at <= NOW()
 				AND b.base44_attested_at IS NOT NULL AND b.hapi_verified_at IS NOT NULL
@@ -42,7 +45,8 @@ export class PostgresProductionAliasRepository implements ProductionAliasReposit
 				AND s.primary_provider = 'HAPI_EMAIL' AND s.email_verified IS TRUE
 				AND c.status = 'active' AND a.status = 'active' AND t.status = 'active'
 			LIMIT 1`, [
-			context.oidcSubject, context.identitySubjectId, context.tenantId, context.applicationId, context.clientId
+			context.oidcSubject, context.identitySubjectId, context.tenantId, context.applicationId, context.clientId,
+			expected?.externalAccountId ?? null, expected?.email ?? null
 		]);
 		const email = result.rows[0]?.verified_email;
 		return email ? { email, emailVerified: true } : undefined;

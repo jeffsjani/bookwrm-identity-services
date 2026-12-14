@@ -104,7 +104,11 @@ import {
 	type ProductionAliasLookup,
 	type VerifiedProductionAlias
 } from "../identity/verifiedAlias/ProductionAliasClaimResolver.js";
-import { PRODUCTION_ALIAS_CLIENT_ID } from "../identity/verifiedAlias/VerifiedAliasGrants.js";
+import { LOCAL_STAGING_ALIAS_CLIENT_ID, PRODUCTION_ALIAS_CLIENT_ID } from "../identity/verifiedAlias/VerifiedAliasGrants.js";
+
+function requiresVerifiedAlias(clientId: string): boolean {
+	return clientId === PRODUCTION_ALIAS_CLIENT_ID || clientId === LOCAL_STAGING_ALIAS_CLIENT_ID;
+}
 
 // __Host- prefix: Secure, host-only, Path=/ — the interaction handle cannot be scoped to another domain.
 const UNIVERSAL_LOGIN_COOKIE = "__Host-hapi_login";
@@ -271,6 +275,7 @@ export class OIDCService {
 		private sandboxEmailAliasResolver?: (oidcSubject: string, clientId: string) =>
 			Promise<{ email: string; emailVerified: true } | undefined>;
 		private productionAliasClaimResolver?: ProductionAliasClaimResolver;
+		private localStagingAliasClaimResolver?: ProductionAliasClaimResolver;
 		private readonly oidcClients: OIDCClientRepository;
 		private readonly clientAuthority: H1ClientAuthority;
 		private readonly claimsService: ClaimsService;
@@ -336,6 +341,10 @@ export class OIDCService {
 
 		configureProductionAliasClaimResolver(resolver: ProductionAliasClaimResolver): void {
 				this.productionAliasClaimResolver = resolver;
+		}
+
+		configureLocalStagingAliasClaimResolver(resolver: ProductionAliasClaimResolver): void {
+				this.localStagingAliasClaimResolver = resolver;
 		}
 
 		configureElitePlusOwnershipPilot(scope: ElitePlusOwnershipPilotScope): void {
@@ -1404,9 +1413,9 @@ export class OIDCService {
 				}
 				await requireApplicationMethod(context.clientId, this.clientAuthority,
 						this.applicationMethodFor(user.authenticationMethod));
-				if (context.clientId === PRODUCTION_ALIAS_CLIENT_ID) {
+				if (requiresVerifiedAlias(context.clientId)) {
 					try {
-						await this.resolveProductionAliasForClient(user.sub, context.clientId, context.scope, user.authenticationMethod);
+						await this.resolveVerifiedAliasForClient(user.sub, context.clientId, context.scope, user.authenticationMethod);
 					} catch (error) {
 						if (!(error instanceof ProductionAliasClaimDenied)) throw error;
 						throw new VerificationError("PRODUCTION_ALIAS_REQUIRED", 403);
@@ -2749,8 +2758,8 @@ export class OIDCService {
 		}> {
 			const canonical = await this.resolveCurrentClaims(oidcSubject);
 			const claims = { ...canonical, primaryEmail: canonical.email, primaryEmailVerified: canonical.emailVerified };
-			if (clientId === PRODUCTION_ALIAS_CLIENT_ID) {
-				const alias = await this.resolveProductionAliasForClient(oidcSubject, clientId, scope, authenticationMethod);
+			if (requiresVerifiedAlias(clientId)) {
+				const alias = await this.resolveVerifiedAliasForClient(oidcSubject, clientId, scope, authenticationMethod);
 				return { ...claims, email: alias.email, emailVerified: true };
 			}
 			if (clientId !== SANDBOX_EMAIL_ALIAS_CLIENT_ID || !scope.split(/\s+/).includes("email") ||
@@ -2767,10 +2776,11 @@ export class OIDCService {
 			};
 		}
 
-		private async resolveProductionAliasForClient(oidcSubject: string, clientId: string, scope: string,
+		private async resolveVerifiedAliasForClient(oidcSubject: string, clientId: string, scope: string,
 				authenticationMethod?: AuthenticatedUser["authenticationMethod"]): Promise<VerifiedProductionAlias> {
-			if (clientId !== PRODUCTION_ALIAS_CLIENT_ID || authenticationMethod !== "HAPI_EMAIL" ||
-				!scope.split(/\s+/).includes("email") || !this.productionAliasClaimResolver) {
+			const resolver = clientId === PRODUCTION_ALIAS_CLIENT_ID ? this.productionAliasClaimResolver :
+				clientId === LOCAL_STAGING_ALIAS_CLIENT_ID ? this.localStagingAliasClaimResolver : undefined;
+			if (!resolver || authenticationMethod !== "HAPI_EMAIL" || !scope.split(/\s+/).includes("email")) {
 				throw new ProductionAliasClaimDenied();
 			}
 			const subject = await identityRegistry.findByOidcSubject(oidcSubject);
@@ -2787,7 +2797,7 @@ export class OIDCService {
 				applicationId: registration.application.id,
 				clientId
 			};
-			return this.productionAliasClaimResolver.resolve(lookup);
+			return resolver.resolve(lookup);
 		}
 
 		// Release Patch 6.2: read-only diagnostics snapshot for /diagnostics/claims -- reuses resolveCurrentClaims

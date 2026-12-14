@@ -3,6 +3,7 @@ import {
 	configuredProductionAliasGrants,
 	configuredProductionAliasPilotSubjects,
 	InvalidProductionAliasConfiguration,
+	LOCAL_STAGING_ALIAS_CLIENT_ID,
 	PRODUCTION_ALIAS_CLIENT_ID,
 	type ProductionAliasGrant
 } from "./VerifiedAliasGrants.js";
@@ -45,11 +46,12 @@ const defaultPolicy: ProductionAliasPolicy = {
 export class ProductionAliasClaimResolver {
 	constructor(
 		private readonly repository: ProductionAliasRepository,
-		private readonly policy: ProductionAliasPolicy = defaultPolicy
+		private readonly policy: ProductionAliasPolicy = defaultPolicy,
+		private readonly clientId: typeof PRODUCTION_ALIAS_CLIENT_ID | typeof LOCAL_STAGING_ALIAS_CLIENT_ID = PRODUCTION_ALIAS_CLIENT_ID
 	) {}
 
 	async resolve(context: ProductionAliasLookup): Promise<VerifiedProductionAlias> {
-		if (context.clientId !== PRODUCTION_ALIAS_CLIENT_ID || !this.policy.claimsEnabled()) {
+		if (context.clientId !== this.clientId || !this.policy.claimsEnabled()) {
 			throw new ProductionAliasClaimDenied();
 		}
 		try {
