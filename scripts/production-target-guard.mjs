@@ -1,4 +1,5 @@
 // Shared fail-closed checks for production-writing scripts. Never prints connection details.
+export const TUNNEL_ACKNOWLEDGEMENT = "railway-private-ssh";
 export function assertApprovedProductionTarget(env) {
 	const need = (cond, msg) => { if (!cond) throw new Error(`Execution refused: ${msg}`); };
 	need(env.HAPI_APP_PROVISIONING_ACKNOWLEDGED === "true", "set HAPI_APP_PROVISIONING_ACKNOWLEDGED=true only for an explicitly approved database target");
@@ -19,8 +20,19 @@ export function assertApprovedProductionTarget(env) {
 	try { name = decodeURI(url.pathname.slice(1)); } catch { throw new Error("Execution refused: invalid database name"); }
 	const schema = env.HAPI_APP_PROVISIONING_DATABASE_SCHEMA;
 	need(Boolean(name) && name === env.HAPI_APP_PROVISIONING_DATABASE_NAME && Boolean(schema), "approved database name and schema are required and must match");
-	need(["require", "verify-full"].includes(url.searchParams.get("sslmode")), "DATABASE_URL must use sslmode=require or verify-full");
-	need(!/^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(url.hostname) && !/(staging|test|dev)/i.test(url.hostname),
-		"DATABASE_URL appears to be non-production or disposable");
-	return { databaseName: name, databaseSchema: schema };
+	const sslmode = url.searchParams.get("sslmode");
+	const loopback = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(url.hostname);
+	// Private-tunnel mode (Railway authenticated SSH tunnel to a loopback port). Explicit, narrow, loopback-only.
+	const tunnelValue = env.HAPI_APP_PROVISIONING_TUNNEL_ACKNOWLEDGED;
+	need(tunnelValue === undefined || tunnelValue === "" || tunnelValue === TUNNEL_ACKNOWLEDGEMENT,
+		`HAPI_APP_PROVISIONING_TUNNEL_ACKNOWLEDGED must be exactly ${TUNNEL_ACKNOWLEDGEMENT} or unset`);
+	const tunnel = tunnelValue === TUNNEL_ACKNOWLEDGEMENT;
+	if (tunnel) {
+		need(loopback, "private-tunnel mode permits only a loopback database host");
+		need(["require", "verify-full", "disable"].includes(sslmode), "DATABASE_URL must use sslmode=require, verify-full or (private tunnel only) disable");
+	} else {
+		need(["require", "verify-full"].includes(sslmode), "DATABASE_URL must use sslmode=require or verify-full");
+		need(!loopback && !/(staging|test|dev)/i.test(url.hostname), "DATABASE_URL appears to be non-production or disposable");
+	}
+	return { databaseName: name, databaseSchema: schema, privateTunnel: tunnel, sslmode };
 }

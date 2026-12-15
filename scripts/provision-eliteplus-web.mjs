@@ -26,6 +26,7 @@ if (!process.argv.includes("--execute")) {
 }
 
 const { databaseName, databaseSchema } = assertApprovedProductionTarget(process.env);
+if (plan.client.clientId === "eliteplus-web") throw new Error("Execution refused: eliteplus-web is registered link-only with scripts/register-eliteplus-web.mjs (no Base44 SSO callback)");
 if (process.stdin.isTTY) throw new Error("Execution refused: supply the approved vault credential via standard input, not a terminal");
 let input = "";
 for await (const chunk of process.stdin) {
