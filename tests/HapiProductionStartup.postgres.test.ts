@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
@@ -11,6 +12,7 @@ const redisUrl = process.env.HAPI_STARTUP_TEST_REDIS_URL;
 describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 		const admin = new pg.Pool({ connectionString: databaseUrl });
 		const schemas: string[] = [];
+		const roles: string[] = [];
 		const children: ChildProcess[] = [];
 		const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
 				.export({ type: "pkcs8", format: "pem" }).toString();
@@ -30,6 +32,15 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				const url = new URL(databaseUrl!);
 				url.searchParams.set("options", `-c search_path=${schema}`);
 				return { url: url.toString(), pool: new pg.Pool({ connectionString: url.toString() }) };
+		}
+
+		function migrate(url: string) {
+				return promisify(execFile)(process.execPath, process.env.HAPI_STARTUP_TEST_COMPILED === "true"
+						? ["dist/migrate.js"] : ["--import", "tsx", "src/migrate.ts"], {
+						env: { PATH: process.env.PATH, DATABASE_URL: url, NODE_ENV: "production",
+								OIDC_ISSUER: "https://id.hapiinc.com", OIDC_ALLOWED_ISSUERS: "https://id.hapiinc.com",
+								CORS_TRUSTED_ORIGINS: "https://id.hapiinc.com", HAPI_SCHEMA_MIGRATION_ACKNOWLEDGED: "true" }
+				});
 		}
 
 		function start(url: string, extraEnv: NodeJS.ProcessEnv = {}, serverScript?: string) {
@@ -102,20 +113,49 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 
 		afterAll(async () => {
 				for (const schema of schemas) await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+				for (const role of roles) await admin.query(`DROP ROLE ${role}`);
 				await admin.end();
 		});
 
-		it("initializes a fresh schema before becoming ready and hides both linking APIs", async () => {
+		it("starts and restarts a restricted runtime on a schema installed by a non-superuser", async () => {
 				const { url, pool } = await newSchema();
 				try {
-						const server = start(url);
+						const owner = `owner_${randomUUID().replaceAll("-", "")}`;
+						const runtime = `runtime_${randomUUID().replaceAll("-", "")}`;
+						const password = randomUUID();
+						for (const role of [owner, runtime]) {
+								await admin.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+								roles.push(role);
+						}
+						const schema = schemas.at(-1)!;
+						await admin.query(`ALTER SCHEMA ${schema} OWNER TO ${owner}`);
+						const roleUrl = (role: string) => {
+								const u = new URL(url);
+								u.username = role;
+								u.password = password;
+								return u;
+						};
+						await migrate(roleUrl(owner).toString());
+						await migrate(roleUrl(owner).toString());
+						await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime};
+								GRANT SELECT ON ALL TABLES IN SCHEMA ${schema} TO ${runtime}`);
+						const runtimeDb = roleUrl(runtime);
+						const restricted = new pg.Pool({ connectionString: runtimeDb.toString() });
+						try {
+								for (const statement of ["CREATE TABLE forbidden (id int)", "ALTER TABLE identity_subjects ADD COLUMN forbidden int",
+										"DROP TABLE identity_subjects", `SET ROLE ${owner}`]) {
+										await expect(restricted.query(statement)).rejects.toMatchObject({ code: "42501" });
+								}
+						} finally { await restricted.end(); }
+						runtimeDb.searchParams.set("options", `-c search_path=${schema} -c default_transaction_read_only=on`);
+						const server = start(runtimeDb.toString());
 						const base = await server.waitForListening();
 						expect((await fetch(`${base}/health/live`)).status).toBe(200);
 						const ready = await fetch(`${base}/health/ready`);
 						expect(ready.status).toBe(200);
 						expect(await ready.json()).toMatchObject({ databaseConnected: true, providerReady: true, migrationsReady: true });
 						const versions = await pool.query("SELECT version FROM schema_migrations ORDER BY version");
-						expect(versions.rows.map(row => row.version)).toEqual(["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"]);
+						expect(versions.rows.map(row => row.version)).toContain("1.5.0");
 						expect((await fetch(`${base}/internal/identity/account-link`, {
 								method: "POST",
 								headers: { authorization: "Bearer synthetic-legacy-key", "x-bookwrm-user-id": "test", "content-type": "application/json" },
@@ -150,12 +190,12 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						await assertLegacyDataUntouched();
 						server.child.kill("SIGTERM");
 						expect(await server.exited).toBe(0);
-						const restarted = start(url);
+						const restarted = start(runtimeDb.toString());
 						const restartedBase = await restarted.waitForListening();
 						const restartedReady = await fetch(`${restartedBase}/health/ready`);
 						expect(restartedReady.status).toBe(200);
 						expect(await restartedReady.json()).toMatchObject({ migrationsReady: true });
-						expect((await pool.query("SELECT version FROM schema_migrations")).rows).toHaveLength(5);
+						expect((await pool.query("SELECT version FROM schema_migrations ORDER BY version")).rows).toEqual(versions.rows);
 						expect((await pool.query("SELECT client_id FROM oidc_clients")).rows).toHaveLength(0);
 						await assertLegacyDataUntouched();
 						if (process.env.HAPI_ROLLBACK_SERVER_PATH) {
@@ -186,6 +226,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 		])("production email configuration: %s", async (_name, extra, succeeds, message) => {
 				const { url, pool } = await newSchema();
 				try {
+						await migrate(url);
 						const server = start(url, extra);
 						if (succeeds) {
 								const base = await server.waitForListening();
@@ -205,6 +246,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				const applicationId = randomUUID();
 				const verificationId = randomUUID();
 				try {
+						await migrate(url);
 						const server = start(url, {
 								HAPI_EMAIL_PROVIDER: "resend",
 								HAPI_EMAIL_PILOT_ALLOWLIST: "pilot@example.com",
@@ -246,6 +288,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 		it("fails readiness for each missing migration, missing unversioned schema, or verification error", async () => {
 				const { url, pool } = await newSchema();
 				try {
+						await migrate(url);
 						const server = start(url);
 						const base = await server.waitForListening();
 						for (const version of ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"]) {
@@ -280,18 +323,19 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				}
 		}, 25_000);
 
-		it("does not become ready when a migration record is not persisted during bootstrap", async () => {
+		it("rolls back when a migration record is not persisted, then permits a clean retry", async () => {
 				const { url, pool } = await newSchema();
 				try {
 						await pool.query(readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8"));
 						await pool.query(`CREATE FUNCTION suppress_migration() RETURNS trigger LANGUAGE plpgsql AS $$
 								BEGIN IF NEW.version = '1.1.0' THEN RETURN NULL; END IF; RETURN NEW; END $$`);
 						await pool.query("CREATE TRIGGER suppress_migration BEFORE INSERT ON schema_migrations FOR EACH ROW EXECUTE FUNCTION suppress_migration()");
-						const server = start(url);
-						const base = await server.waitForListening();
-						const ready = await fetch(`${base}/health/ready`);
-						expect(ready.status).toBe(503);
-						expect(await ready.json()).toMatchObject({ migrationsReady: false });
+						await expect(migrate(url)).rejects.toMatchObject({ stderr: expect.stringContaining("migration 1.1.0") });
+						expect((await pool.query("SELECT to_regclass('hapi_sessions') AS name")).rows[0].name).toBeNull();
+						await pool.query("DROP TRIGGER suppress_migration ON schema_migrations");
+						await migrate(url);
+						const base = await start(url).waitForListening();
+						expect((await fetch(`${base}/health/ready`)).status).toBe(200);
 				} finally {
 						await pool.end();
 				}
@@ -300,6 +344,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 		it("checks email schema tables when the email provider is configured", async () => {
 				const { url, pool } = await newSchema();
 				try {
+						await migrate(url);
 						const server = start(url, {
 								HAPI_EMAIL_PROVIDER: "resend",
 								HAPI_EMAIL_AUTHENTICATION_ENABLED: "true",
@@ -324,6 +369,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 		it("refuses a partially configured production pilot allowlist", async () => {
 			const { url, pool } = await newSchema();
 			try {
+				await migrate(url);
 				const server = start(url, {
 					HAPI_EMAIL_PROVIDER: "resend",
 					HAPI_EMAIL_PILOT_APPLICATION_ID: randomUUID(),
@@ -343,6 +389,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				"does not change readiness for %s", async issuer => {
 				const { url, pool } = await newSchema();
 				try {
+						await migrate(url);
 						const server = start(url, { OIDC_ISSUER: issuer, OIDC_ALLOWED_ISSUERS: issuer });
 						const base = await server.waitForListening();
 						await pool.query("DELETE FROM schema_migrations WHERE version = '1.0.0'");
@@ -356,43 +403,44 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				}
 		}, 25_000);
 
-		it("exits before listening when schema initialization fails despite a reachable database", async () => {
+		it("exits before listening on an unmigrated database without creating schema objects", async () => {
 				const { url, pool } = await newSchema();
 				try {
 						await pool.query("CREATE TABLE identity_subjects (id integer)");
 						expect((await pool.query("SELECT 1")).rows).toHaveLength(1);
 						const server = start(url);
 						expect(await server.exited).not.toBe(0);
-						expect(server.output()).toContain("Failed to bootstrap Identity Registry schema at startup");
+						expect(server.output()).toContain("missing schema_migrations");
+						expect((await pool.query("SELECT to_regclass('schema_migrations') AS name")).rows[0].name).toBeNull();
 						expect(server.output()).not.toContain("Server listening");
 				} finally {
 						await pool.end();
 				}
 		}, 25_000);
 
-		it("exits before listening when the startup seed migration fails", async () => {
+		it("rolls back schema and migration records when the registry seed fails", async () => {
 				const { url, pool } = await newSchema();
 				try {
 						await pool.query(readFileSync(new URL("../src/identity/schema.sql", import.meta.url), "utf8"));
 						await pool.query(`CREATE FUNCTION reject_seed() RETURNS trigger LANGUAGE plpgsql AS $$
 								BEGIN RAISE EXCEPTION 'synthetic seed failure'; END $$`);
 						await pool.query("CREATE TRIGGER reject_seed BEFORE INSERT ON tenants FOR EACH ROW EXECUTE FUNCTION reject_seed()");
-						const server = start(url);
-						expect(await server.exited).not.toBe(0);
-						expect(server.output()).toContain("Failed to seed Bookwrm Tenant/Application at startup");
-						expect(server.output()).not.toContain("Server listening");
+						await expect(migrate(url)).rejects.toMatchObject({ stderr: expect.stringContaining("synthetic seed failure") });
+						expect((await pool.query("SELECT version FROM schema_migrations")).rows).toHaveLength(0);
+						expect((await pool.query("SELECT to_regclass('hapi_sessions') AS name")).rows[0].name).toBeNull();
 				} finally {
 						await pool.end();
 				}
 		}, 25_000);
 
-		it("exits before listening when a later required schema initializer fails", async () => {
+		it("exits before listening when a migrated schema has an incompatible column", async () => {
 				const { url, pool } = await newSchema();
 				try {
-						await pool.query("CREATE TABLE hapi_face_enrollment_bindings (id integer)");
+						await migrate(url);
+						await pool.query("ALTER TABLE oidc_clients RENAME COLUMN require_pkce TO incompatible");
 						const server = start(url);
 						expect(await server.exited).not.toBe(0);
-						expect(server.output()).toContain("identity_subject_id");
+						expect(server.output()).toContain("oidc_clients.require_pkce");
 						expect(server.output()).not.toContain("Server listening");
 				} finally {
 						await pool.end();

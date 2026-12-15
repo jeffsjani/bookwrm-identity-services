@@ -27,6 +27,7 @@ export type Base44ApplicationSeedDependencies = {
 		applications?: ApplicationRepository;
 		oidcClients?: OIDCClientRepository;
 		postgresClient?: PostgresClient;
+		preserveExisting?: boolean;
 };
 
 function defaultTenants(): TenantRepository {
@@ -70,7 +71,7 @@ function isHapiProductionIssuer(): boolean {
 
 // Bookwrm/Base44-scoped migration: seeds Tenant #1 (Bookwrm) + Application #1 (Bookwrm Base44) + its
 // OIDCClient row from the legacy env-driven Base44 config, then backfills any pre-H1 IdentitySubjects
-// onto that Application. Idempotent -- safe to run on every process start (mirrors ensureIdentitySchema()).
+// onto that Application. Run explicitly during migration, not at server startup.
 export async function ensureBookwrmApplicationSeed(
 		deps: Base44ApplicationSeedDependencies = {}
 ): Promise<Base44ApplicationSeedResult> {
@@ -78,7 +79,7 @@ export async function ensureBookwrmApplicationSeed(
 		const applications = deps.applications ?? defaultApplications();
 		const oidcClients = deps.oidcClients ?? defaultOidcClients();
 
-		const tenant = await tenants.upsert({
+		const tenant = (deps.preserveExisting && await tenants.findById(BOOKWRM_TENANT_ID)) || await tenants.upsert({
 				id: BOOKWRM_TENANT_ID,
 				name: "Bookwrm",
 				slug: "bookwrm",
@@ -86,7 +87,7 @@ export async function ensureBookwrmApplicationSeed(
 		});
 
 		const currentApplication = await applications.findById(BOOKWRM_APPLICATION_ID);
-		const application = await applications.upsert({
+		const application = (deps.preserveExisting && currentApplication) || await applications.upsert({
 				id: BOOKWRM_APPLICATION_ID,
 				tenantId: tenant.id,
 				name: "Bookwrm Base44",
@@ -100,7 +101,7 @@ export async function ensureBookwrmApplicationSeed(
 
 		const [legacyClient] = registerBase44OIDCClient();
 		let clientSeeded = false;
-		if (legacyClient) {
+		if (legacyClient && !(deps.preserveExisting && await oidcClients.findByClientId(legacyClient.client_id))) {
 				await oidcClients.upsert({
 						id: randomUUID(),
 						applicationId: application.id,

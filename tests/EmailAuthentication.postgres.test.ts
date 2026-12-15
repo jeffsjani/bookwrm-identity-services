@@ -415,6 +415,7 @@ describe.skipIf(!databaseUrl)("H4 isolated PostgreSQL identity resolution and si
 			const old = await upgraded.findById(flow.challengeId);
 			await upgraded.ensureSchema();
 			await upgraded.ensureSchema();
+			await new PostgresEmailAuthenticationRepository(isolated).ensureSchema();
 			const constraint = (await isolated.query("SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verification_challenges'::regclass AND conname='verification_challenges_purpose_check'")).rows[0].definition;
 			expect(constraint).toContain("AUTHENTICATION");
 			expect(await upgraded.findById(flow.challengeId)).toEqual(old);

@@ -5,7 +5,8 @@ import { featureFlags } from "../config/FeatureFlagService.js";
 import { identityService } from "../identity/IdentityService.js";
 import { oidcService } from "../oidc/oidcServiceInstance.js";
 import { getRedisClient } from "../oidc/infrastructure/RedisInfrastructure.js";
-import { getMissingRequiredSchema, getPostgresPool } from "../identity/infrastructure/PostgresInfrastructure.js";
+import { getPostgresPool } from "../identity/infrastructure/PostgresInfrastructure.js";
+import { verifyDatabaseSchema } from "../identity/DatabaseSchema.js";
 import { HAPI_PRODUCTION_ISSUER } from "../config/IssuerPolicy.js";
 import { identityCircuitBreaker } from "../infrastructure/CircuitBreaker.js";
 import { DependencyHealthMonitor } from "../infrastructure/DependencyHealthMonitor.js";
@@ -115,15 +116,7 @@ async function checkProductionMigrations(app: FastifyInstance): Promise<boolean>
 				const timeout = new Promise<never>((_resolve, reject) => {
 						timer = setTimeout(() => reject(new Error("schema verification timeout")), DATABASE_PING_TIMEOUT_MS);
 				});
-				const missing = await Promise.race([
-						getMissingRequiredSchema(configuration.get("HAPI_EMAIL_AUTHENTICATION_ENABLED") === "true" &&
-								Boolean(configuration.get("HAPI_EMAIL_PROVIDER"))),
-						timeout
-				]);
-				if (missing.versions.length || missing.tables.length) {
-						app.log.warn({ missingVersions: missing.versions, missingTables: missing.tables }, "Required schema is incomplete");
-						return false;
-				}
+				await Promise.race([verifyDatabaseSchema(), timeout]);
 				return true;
 		} catch (error) {
 				app.log.error({ error }, "Failed to verify required schema");

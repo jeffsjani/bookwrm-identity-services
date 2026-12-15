@@ -72,7 +72,6 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 	requireSetting("DATABASE_URL");
 	const pool = getPostgresPool() as pg.Pool;
 	const repository = new PostgresVerificationChallengeRepository(pool);
-	await repository.ensureSchema();
 	const service = new EmailVerificationService(repository, provider, secrets, policy, Date.now, pilotAllowlist.allows);
 	const authority = {
 		clients: new PostgresOIDCClientRepository(), applications: new PostgresApplicationRepository(), tenants: new PostgresTenantRepository()
@@ -89,7 +88,6 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 			throw new Error("B4B sandbox proof key must be fresh and distinct from B3 bridge keys");
 		}
 		const sandboxRepository = new PostgresSandboxVerifiedEmailRepository(pool);
-		await sandboxRepository.ensureSchema();
 		const expectedBase44AccountId = requireSetting("HAPI_B4B_BASE44_USER_ID");
 		const expectedEmail = requireSetting("HAPI_B4B_BASE44_EMAIL");
 		const base44Origin = requireSetting("HAPI_B4B_BASE44_ORIGIN").trim();
@@ -109,7 +107,6 @@ export async function configureEmailVerification(app: FastifyInstance, env = pro
 				expectedBase44AccountId, sandboxService.getAliasEmail());
 	}
 	const authenticationRepository = new PostgresEmailAuthenticationRepository(pool);
-	await authenticationRepository.ensureSchema();
 	if (env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true") return;
 	const authentication = new EmailAuthenticationService(service, repository, authenticationRepository);
 	await registerEmailAuthenticationRoutes(app, authentication, authority);
