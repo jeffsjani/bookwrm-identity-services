@@ -1,5 +1,4 @@
-// Fixed, reviewed client profiles. Callbacks are exact and come from the approved Base44 readiness reports;
-// there is deliberately no command-line override.
+// Fixed client profiles use exact approved callbacks with no command-line override.
 const common = {
 	grantTypes: ["authorization_code"], responseTypes: ["code"], scopes: ["openid", "email", "profile"],
 	authMethod: "client_secret_basic", requirePkce: true, initialStatus: "suspended"
@@ -14,6 +13,11 @@ export const PROFILES = {
 		application: { name: "Elite+ SSO Sandbox", slug: "eliteplus-sso-sandbox", applicationKey: "ELITEPLUS_SSO_SANDBOX" },
 		client: { ...common, clientId: "eliteplus-sso-sandbox",
 			redirectUris: ["https://app.base44.com/api/apps/6b0f0f1bb6e7a0bee2a8a8d5/auth/sso/callback"] }
+	},
+	"eliteplus-enrollment": {
+		application: { name: "Elite+ Enrollment", slug: "eliteplus-enrollment", applicationKey: "ELITEPLUS_ENROLLMENT" },
+		client: { ...common, clientId: "eliteplus-enrollment",
+			redirectUris: ["https://eliteplus.life/api/hapi-id/callback"] }
 	}
 };
 export function planFor(profileName, tenantId, applicationId) {

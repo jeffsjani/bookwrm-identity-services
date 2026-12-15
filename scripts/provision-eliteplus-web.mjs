@@ -4,7 +4,7 @@ import { provisionApplicationClient } from "./application-client-provisioning.mj
 import { assertApprovedProductionTarget } from "./production-target-guard.mjs";
 import { planFor } from "./eliteplus-client-profiles.mjs";
 
-const USAGE = "usage: provision-eliteplus-web.mjs [--profile eliteplus-web|eliteplus-sso-sandbox] --tenant-id UUID --application-id UUID [--execute]  (secret via stdin, execute only)";
+const USAGE = "usage: provision-eliteplus-web.mjs [--profile eliteplus-web|eliteplus-sso-sandbox|eliteplus-enrollment] --tenant-id UUID --application-id UUID [--execute]  (secret via stdin, execute only)";
 const args = new Map();
 for (let i = 2; i < process.argv.length; i++) {
 	const key = process.argv[i];
