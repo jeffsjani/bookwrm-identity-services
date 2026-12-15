@@ -23,7 +23,6 @@ export async function configureRegistration(app: FastifyInstance, env = process.
 		env.HAPI_EMAIL_AUTHENTICATION_ENABLED !== "true";
 	const repository = new PostgresRegistrationRepository(getPostgresPool() as pg.Pool,
 		(email, context) => !disabledProductionEmail && pilotAllowlist.allows(email, context));
-	await repository.ensureSchema();
 	const service = new RegistrationService(repository);
 	await registerRegistrationRoutes(app, service, {
 		clients: new PostgresOIDCClientRepository(), applications: new PostgresApplicationRepository(), tenants: new PostgresTenantRepository()

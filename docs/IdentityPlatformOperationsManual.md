@@ -37,8 +37,8 @@ PrivateID supplies only:
 
 ## 2. Backup
 
-- The Identity Registry (`identity_subjects` table) is the only durable state that must be backed up. Redis holds nothing durable by design (Task 4/RC1-K).
-- Use standard PostgreSQL backup tooling (`pg_dump`/managed provider snapshots) against the `identity_subjects` table and its containing database.
+- Back up the full HAPI PostgreSQL database, including identities, client registrations, account links, sessions and audit records. Redis holds transient state.
+- Use a managed provider snapshot or a full logical backup (`pg_dump`). Keep the recovery point private and verify restore to an isolated database before cutover.
 - Recommended cadence: continuous WAL archiving or provider-managed point-in-time recovery, since this table is written on every login.
 
 ## 3. Restore
@@ -49,7 +49,9 @@ PrivateID supplies only:
 
 ## 4. Migration
 
-- Schema changes to `identity_subjects` should be applied as additive, backward-compatible `ALTER TABLE` statements executed before deploying code that depends on new columns (expand/contract pattern). There is currently no migration framework in this repository — changes go through `src/identity/schema.sql` plus a manual, reviewed DDL step against the target database.
+- Before starting a PostgreSQL-backed release, build the app and run `HAPI_SCHEMA_MIGRATION_ACKNOWLEDGED=true npm run migrate` as an explicitly approved job with the non-superuser schema-owner connection and the target issuer and feature configuration. Verify the target and recovery point before running it. The command applies the existing SQL and registry seed/backfill in a single transaction and verifies the resulting schema before committing.
+- Use a different connection for the application runtime. Grant it access to the installed schema and only the data operations it needs, not ownership, schema `CREATE`, or membership in the migration role. Startup verifies the schema and refuses to listen if the required migration or schema objects are missing or incompatible. Apply migrations before enabling an optional feature with its own schema.
+- The existing guarded B5.3 staging-only alias migration remains separate and must already be applied when the staging alias flags are enabled. Never run it in production. Staging console callback settings and client-secret rotation are separate operator tasks; the server no longer changes them on boot. Retain existing client registrations.
 - Application-level migration (e.g., moving users from a prior identity model) is **not** a bulk operation: per RC1 Task J, identities migrate naturally on first successful login through `IdentityRegistry.resolveOrCreate()`.
 
 ## 5. Failover

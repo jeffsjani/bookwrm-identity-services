@@ -15,10 +15,10 @@ export interface PostgresClient {
 }
 
 let pool: pg.Pool | undefined;
-let schemaEnsured = false;
 
 // Current Identity Registry schema version (Task 3, Sprint 5.1; bumped by HAPI ID V2-B, V2-C).
 export const CURRENT_SCHEMA_VERSION = "1.4.0";
+export const SCHEMA_INSTALL_VERSION = "1.5.0";
 export const CURRENT_SCHEMA_DESCRIPTION = "Passkey display names (V2-E)";
 const PASSKEY_SCHEMA_VERSION = "1.3.0";
 const PASSKEY_SCHEMA_DESCRIPTION = "Passkey credential enrollment (V2-E)";
@@ -63,12 +63,8 @@ export function getPostgresPool(): PostgresClient {
 		return pool;
 }
 
-// Idempotent bootstrap; safe to call on every process start (Task 2/Task 6 "Restart").
+// Idempotent Identity Registry migration; callers can supply a transaction client.
 export async function ensureIdentitySchema(client: PostgresClient = getPostgresPool()): Promise<void> {
-		if (schemaEnsured) {
-				return;
-		}
-
 		const schemaDirectory = join(dirname(fileURLToPath(import.meta.url)), "..");
 		// Ordered, additive-only DDL files; each must remain individually idempotent.
 		// schema-sessions.sql precedes schema-refresh.sql: refresh_token_families references hapi_sessions.
@@ -87,7 +83,6 @@ export async function ensureIdentitySchema(client: PostgresClient = getPostgresP
 				);
 		}
 
-		schemaEnsured = true;
 }
 
 export async function getMissingRequiredSchema(
@@ -103,7 +98,8 @@ export async function getMissingRequiredSchema(
 				),
 				client.query<{ name: string }>(
 						`SELECT name FROM unnest($1::text[]) AS names(name)
-						 WHERE EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass(name) AND relkind IN ('r', 'p'))`,
+						 WHERE EXISTS (SELECT 1 FROM pg_class
+						 WHERE oid = to_regclass(format('%I.%I', current_schema(), name)) AND relkind IN ('r', 'p'))`,
 						[tables]
 				)
 		]);
@@ -128,7 +124,7 @@ export async function getSchemaVersionInfo(client: PostgresClient = getPostgresP
 
 		return {
 				schemaVersion: latestVersion,
-				migrationStatus: latestVersion === CURRENT_SCHEMA_VERSION ? "current" : "pending"
+				migrationStatus: [CURRENT_SCHEMA_VERSION, SCHEMA_INSTALL_VERSION].includes(latestVersion) ? "current" : "pending"
 		};
 }
 
@@ -186,6 +182,5 @@ export async function closePostgresPool(): Promise<void> {
 		if (pool) {
 				await pool.end();
 				pool = undefined;
-				schemaEnsured = false;
 		}
 }

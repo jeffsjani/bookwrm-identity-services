@@ -25,7 +25,6 @@ export async function configureFaceEnrollment(app: FastifyInstance, env = proces
 		throw new Error("HAPI Face enrollment requires H4 email authentication");
 	}
 	const repository = new PostgresFaceEnrollmentRepository(getPostgresPool() as pg.Pool);
-	await repository.ensureSchema();
 	const provider = new PrivateIDClient();
 	const service = new HapiFaceEnrollmentService(repository, async (transactionId, options) => {
 		const session = await provider.createEnrollmentSession(transactionId, AbortSignal.timeout(10_000),
