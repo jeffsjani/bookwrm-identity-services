@@ -1,6 +1,6 @@
 # HAPI ID Issue #25 Production Cutover Runbook
 
-**Status:** Cutover attempted and failed at runtime restriction validation. Application and credential rollback completed. The migration and role state remain additive and the live release branch is restored to `74d0aae2853e952e7b4385f90f0e6604c299bc2f`. No destructive data recovery was performed.
+**Status:** First cutover attempt was rolled back after runtime restriction validation exposed the B3 trigger defect. The corrected candidate has completed local, isolated PostgreSQL and staging-equivalent validation. No production retry is authorized until a separate owner action.
 
 ## Production target
 
@@ -14,7 +14,8 @@
 | PostgreSQL system identifier | `7711044137697259579` |
 | Production issuer | `https://id.hapiinc.com` |
 | Deployed baseline | `74d0aae2853e952e7b4385f90f0e6604c299bc2f`, deployment `dbe91dc0-8ef9-41ad-9c96-fad7bfc245f3` |
-| Final candidate | `5d6b4fccf4cc0c674fe9beb1316768578145a59f`, based on deployed production baseline. The source candidate is 5d6b4fc; subsequent commits are documentation-only certification updates. |
+| Corrected source candidate | `eb788dfb72521ac931deebae5775ab581e52f536`, based on deployed production baseline `74d0aae…` and including the B3 definer-trigger repair |
+| Original failed source candidate | `5d6b4fccf4cc0c674fe9beb1316768578145a59f` |
 | Certified backup | `dde37b5b-3080-4597-a978-c847136ee359`, name `Issue25-production-recovery-2026-12-16`, created `2026-12-16T00:43:00.912Z` |
 | Native restore rehearsal | Completed in isolated `NEW_SERVICE` restore; temporary restore service removed |
 | Recovery volume instance | `731610af-ba65-465d-9981-950f94b0facb` |
@@ -23,15 +24,15 @@ Always pass these project, environment, service, and Postgres IDs to Railway com
 
 ## Candidate scope
 
-The candidate applies only the Issue #25 schema migration/verify-only startup correction to production SHA `74d0aae…`. It retains production schema assets and adds `npm run migrate`; it changes no dependencies or lockfile. B5 staging alias schemas, migration scripts, staging clients, test accounts, and B5 flags are excluded. Existing production B4B sandbox tables/configuration remain unchanged and its feature flag remains off.
+The corrected candidate applies the Issue #25 migration/verify-only startup correction and the narrow B3 definer-trigger repair to production SHA `74d0aae…`. It retains production schema assets, adds `npm run migrate`, and adds no unrelated application features. B5 staging alias schemas, migration scripts, staging clients, test accounts, and B5 flags are excluded. Existing production B4B sandbox tables/configuration remain unchanged and its feature flag remains off.
 
 Production runtime grants intentionally do **not** include `UPDATE oidc_clients.redirect_uris` or client-secret updates. The matching SQL exists only in the staging callback-registration operation, and production does not run that operation. The production grant candidate is in `scripts/issue25-production-grant-runtime.sql`; role creation/ownership is in `scripts/issue25-production-create-roles.sql`. Both scripts are unexecuted and fail closed unless the live target fingerprint matches.
 
 ## Readiness evidence and blockers
 
 - Production is currently on SHA `74d0aae…`; Railway metadata omitted `commitSha`, but its deployment branch/commit message match the fetched remote production ref.
-- Production health/readiness and OIDC discovery passed. JWKS fingerprint: `f4d43d27465165608d142ba225ba627c9ba1975b2c1ed5eaf187850a442c0479`.
-- Production database has 36 tables, schema version `1.4.0`, 2 identities, 4 clients, 1 application account link, 6 identity audit rows, and only the `postgres` superuser login. The current runtime therefore has unrestricted privileges.
+- Production health/readiness and OIDC discovery passed. Canonical JWKS evidence: raw response SHA-256 `3a6dc16b17a09472c65baadc716068bb413e8f427eedeff2b11777515e7ed937`, key ID `rsa-1-B6mWv7MqEv3fWJdN`, and RFC 7638 RSA thumbprint `YH5PJ_UOWEA05QWPbz7FW1FToQweJYm3WLp3PS6oADk`. The earlier `e4c6c1d…` label was not traceable to a saved public-key snapshot; all saved pre/post/rollback snapshots match `3a6dc16…` and the same key ID.
+- After rollback, production database state is schema `1.5.0`, exactly one `1.5.0` migration record, public/schema owner `hapi_migrator`, 36 tables, 86 indexes, 465 constraints, 2 identities, 4 clients, 1 application account link, 1 application-link audit row and 6 identity-link audit rows. The active rollback credential is the restored legacy credential, whose live `current_user` is `postgres` and is superuser; this is not the target restricted runtime state.
 - Production enabled paths: OIDC, Universal Login, HAPI email OTP, and PrivateID authentication. Persistent session issuance, refresh grants, passkeys, Apple/Google federation, B4B sandbox, HAPI account-linking API, and Elite+ ownership pilot are off. Existing HAPI sessions are all revoked.
 - The deployed production source still registers the service-authenticated legacy `/internal/identity/account-link` endpoint (unlike the separate account-linking feature flag). The production runtime matrix therefore retains `INSERT identity_account_links`; its trigger writes the mirrored application link and audit. Do not remove this grant unless that route is separately disabled in an approved code release.
 - The Base44 health probe reports `degraded`; HAPI readiness remains `ready`. The health route probes the separate Identity Platform adapter in the background. OIDC authorization, token issuance and JWKS do not call this probe. It does not block HAPI OIDC, though Base44's own upstream identity API may independently be unhealthy; investigate that adapter before relying on its legacy `/identity/*` operations.
@@ -40,7 +41,7 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 - Structural restore integrity passed: live/restored database `railway`, system identifier `7711044137697259579`, 36 tables, 86 public indexes, 465 public constraints, 36 table-size objects, and table-size fingerprint `bb532cb88f4ac40d98b30c55896b7f76` matched. Both schemas showed `1.4.0` before the cutover migration.
 - Data-level restore integrity also passed: 2 identities, 4 OIDC clients, 1 application ownership link, 1 application-link audit row, 6 identity-link audit rows, 2 B4B sandbox alias bindings, 4 B4B sandbox alias audits, and 5 migration records matched. These data counts are aggregate evidence, not PII disclosure.
 - `DATABASE_URL` remains present and recoverable in the live backend and Postgres Railway variable sets. Variable values were not printed or changed. The previous successful deployment `dbe91dc0-...` remains redeployable together with the existing credential configuration.
-- The HAPI runtime grant design is compatible with rollback: the `hapi_migrator` and `hapi_runtime` roles are additive and the migration is additive. Rollback first restores the escrowed pre-cutover `DATABASE_URL` and redeploys the previous application; do not remove roles or reverse `1.5.0` unless a separately approved data-recovery action requires it.
+- The HAPI runtime grant design is compatible with rollback: the `hapi_migrator` and `hapi_runtime` roles are additive and the migration is additive. The corrected B3 trigger executes as `SECURITY DEFINER` under migrator ownership, so runtime does not receive direct canonical-link or application-link-audit mutation. Rollback first restores the escrowed pre-cutover `DATABASE_URL` and redeploys the previous application; do not remove roles or reverse `1.5.0` unless a separately approved data-recovery action requires it.
 - Base44 production account roster/roles/entitlements cannot be verified from HAPI/Railway. No Base44 configuration or account changes are authorized here.
 
 ## Ordered cutover procedure
@@ -56,16 +57,16 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ### B. Migration and grants
 
-1. Connect only to the exact production Postgres target as the current administrator. Generate separate local secrets through the approved secret manager and expose them to the psql process only as `HAPI_MIGRATOR_PASSWORD` and `HAPI_RUNTIME_PASSWORD`; run `scripts/issue25-production-create-roles.sql` with the exact database fingerprint. It creates separate `hapi_migrator` and `hapi_runtime` non-superuser roles; the migrator owns the `public` HAPI schema, existing HAPI tables and trigger function. Runtime receives only schema `USAGE` at this stage.
-2. Run the candidate build through CI or the approved release workflow. Run `npm run migrate` as `hapi_migrator`, with `NODE_ENV=production`, the pinned production issuer, and `HAPI_SCHEMA_MIGRATION_ACKNOWLEDGED=true`. Do not pass credentials in command-line arguments or logs.
+1. Connect only to the exact production Postgres target as the current administrator. Generate separate local secrets through the approved secret manager and expose them to the psql process only as `HAPI_MIGRATOR_PASSWORD` and `HAPI_RUNTIME_PASSWORD`. Because a prior attempt already provisioned `hapi_migrator` and `hapi_runtime`, do not rerun role creation if the exact roles, owners and migration state match; instead rotate only if a separately approved script explicitly provisions them. The next run may begin from `1.5.0` with `hapi_migrator` as public/table owner.
+2. Run the corrected candidate build through CI or the approved release workflow. Re-run `npm run migrate` idempotently as `hapi_migrator`, with `NODE_ENV=production`, the pinned production issuer, and `HAPI_SCHEMA_MIGRATION_ACKNOWLEDGED=true`. The entrypoint must confirm `1.5.0` remains exact once and must replace the B3 trigger function with `SECURITY DEFINER`, pinned `search_path`, and `hapi_migrator` ownership. Do not pass credentials in command-line arguments or logs.
 3. Verify migration `1.5.0`, the exact target fingerprint, and unchanged identity/client/link/audit counts. Stop on any unexpected row/table/client change or migration error.
-4. Run `scripts/issue25-production-grant-runtime.sql` as the administrator. It grants the reviewed H2/H3/PrivateID/admin operations, column-limited updates, and no schema ownership, DDL, sequences, client redirect/client-secret updates, or migrator membership. Validate catalog privileges and DDL denial on a production-like isolated restore before proceeding.
+4. Run `scripts/issue25-production-grant-runtime.sql` as the administrator. The script grants the reviewed H2/H3/PrivateID/admin operations and direct `identity_link_audit` INSERT coverage; it does not grant direct `application_account_links` or `application_account_link_audit` INSERT/UPDATE, schema ownership, DDL, migrator membership, or OIDC client secret/redirect mutation. It additionally fails closed unless the B3 trigger is security-definer and owned by `hapi_migrator`. Validate catalog privileges and DDL denial on a production-like isolated database before proceeding.
 
 ### C. Deploy and switch credentials
 
-1. Deploy source candidate `5d6b4fccf4cc0c674fe9beb1316768578145a59f` to the production backend **while it still uses the previous privileged credential**. Do not merge or push to `release/hapi-id-production` without the owner cutover authorization: Railway automatically deploys a release-branch advance. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
+1. Deploy corrected source candidate `eb788dfb72521ac931deebae5775ab581e52f536` to the production backend **while it still uses the previous privileged credential**. Do not merge or push to `release/hapi-id-production` without the owner cutover authorization: Railway automatically deploys a release-branch advance. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
 2. Verify the exact deployed revision using source metadata plus runtime/build evidence. Confirm verify-only startup, schema version `1.5.0`, readiness, OIDC discovery, and unchanged JWKS fingerprint. Stop before credential switch if any check fails.
-3. Switch only production backend `DATABASE_URL` to the securely generated `hapi_runtime` credential via Railway's secret-safe input path. Never expose the URL in terminal output, logs, PRs, or chat.
+3. Before credential switch, prove the B3 trigger in a transaction that will be rolled back: insert one synthetic `identity_account_links` row under `hapi_runtime`, verify exactly one canonical link and audit row exist inside the transaction, verify direct canonical-link/audit mutation is denied, then `ROLLBACK`; confirm no synthetic row or audit remains. Switch only production backend `DATABASE_URL` to the securely generated `hapi_runtime` credential via Railway's secret-safe input path. Never expose the URL in terminal output, logs, PRs, or chat.
 4. Verify the new deployment and restart are healthy; execute synthetic/read-only auth checks, OIDC discovery/JWKS, and required database operations. Confirm existing identities, clients, links, audits, feature flags, and Base44 user state remain unchanged. Do not send real OTPs or perform attended SSO without separate authorization.
 5. Verify the runtime is non-superuser, not a member of `hapi_migrator`, has no schema `CREATE`/ownership, cannot DDL, and has no OIDC-client redirect update grant. Confirm no staged Railway patch remains.
 
@@ -78,9 +79,9 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ## Current decision
 
-**FAIL — production cutover rolled back.**
+**NO-GO — no production retry until separate owner authorization.**
 
-Execution passed preflight, created a fresh backup `13be7357-978c-4b47-a48f-60c6da66d161`, provisioned non-superuser migrator/runtime roles, migrated live schema to `1.5.0`, and deployed candidate `5d6b4fccf4cc0c674fe9beb1316768578145a59f`. Runtime validation found that the legacy B3 identity-link trigger write is denied as `42501` under `hapi_runtime`, preserving B3 continuity is a material blocker.
+Execution passed preflight, created a fresh backup `13be7357-978c-4b47-a48f-60c6da66d161`, provisioned non-superuser migrator/runtime roles, migrated live schema to `1.5.0`, and deployed the original candidate `5d6b4fccf4cc0c674fe9beb1316768578145a59f`. Runtime validation found that the legacy B3 identity-link trigger write was denied as `42501` under `hapi_runtime`; B3 continuity was the material blocker. The corrected candidate `eb788dfb72521ac931deebae5775ab581e52f536` changes the trigger to a migrator-owned, pinned-search-path `SECURITY DEFINER` function and adds direct `identity_link_audit` INSERT coverage without direct canonical-link/audit mutation.
 
 The live `DATABASE_URL` was restored to the escrowed pre-cutover reference. Deployment `12a34f51-210e-4039-8159-566e8ee0a2ce` from baseline `74d0aae2853e952e7b4385f90f0e6604c299bc2f` succeeded; candidate deployment `00b8cba7-1366-4dd9-886f-6d5f621828e2` was removed. The release branch is restored to `74d0aae2853e952e7b4385f90f0e6604c299bc2f`. Live health, readiness, discovery and JWKS remain healthy; no live database row restore or data deletion was performed.
 
