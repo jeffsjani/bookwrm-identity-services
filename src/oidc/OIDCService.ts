@@ -2274,18 +2274,14 @@ export class OIDCService {
 												error: "Enter a valid email address." }));
 								}
 								if (isStagingAliasClient(interaction.clientId) && this.stagingAliasEnrollmentEntry) {
-										const aliasMailbox = process.env.HAPI_B5_STAGING_MAILBOX?.trim();
-										if (aliasMailbox) {
-												let normalizedAlias: string | undefined;
-												try { normalizedAlias = normalizeEmail(aliasMailbox); } catch { normalizedAlias = undefined; }
-												if (normalizedAlias && normalizeEmail(email.data) === normalizedAlias) {
-														return send(reply, 400, emailPage({
-																tenantName: interaction.binding?.tenantName,
-																clientId: interaction.clientId,
-																csrf: interaction.csrf,
-																error: "Use the approved HAPI ID email for this Elite+ staging account."
-														}));
-												}
+										const subject = await identityRegistry.findById(this.stagingAliasEnrollmentEntry.identitySubjectId);
+										if (subject && !stagingAliasPrimaryMailboxApproved(email.data, subject, this.stagingAliasEnrollmentEntry)) {
+												return send(reply, 400, emailPage({
+														tenantName: interaction.binding?.tenantName,
+														clientId: interaction.clientId,
+														csrf: interaction.csrf,
+														error: "Enter the email address you use for HAPI ID."
+												}));
 										}
 								}
 								requireSandboxLease(interaction.clientId, authority.context.applicationId ?? "",

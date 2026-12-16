@@ -281,6 +281,21 @@ describe("Elite+ staging primary-mailbox guard", () => {
 		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", subject as never, entry)).toBe(true);
 		expect(stagingAliasPrimaryMailboxApproved("jeffjani@gmail.com", subject as never, entry)).toBe(false);
 		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", undefined, entry)).toBe(false);
+
+		const memberA = { status: "ACTIVE", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "member-a-primary@example.test" };
+		expect(stagingAliasPrimaryMailboxApproved("member-a-primary@example.test", memberA as never, entry)).toBe(true);
+		expect(stagingAliasPrimaryMailboxApproved("member-a-alias@example.test", memberA as never, entry)).toBe(false);
+
+		const memberB = { status: "ACTIVE", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "member-b@example.test" };
+		expect(stagingAliasPrimaryMailboxApproved("member-b@example.test", memberB as never, entry)).toBe(true);
+
+		const memberC = undefined;
+		expect(stagingAliasPrimaryMailboxApproved("member-c@example.test", memberC as never, entry)).toBe(false);
+
+		const memberD = { status: "ACTIVE", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "member-d-primary@example.test" };
+		expect(stagingAliasPrimaryMailboxApproved("member-d-primary@example.test", memberD as never, entry)).toBe(true);
+		expect(stagingAliasPrimaryMailboxApproved("member-d-alias-1@example.test", memberD as never, entry)).toBe(false);
+		expect(stagingAliasPrimaryMailboxApproved("member-d-alias-2@example.test", memberD as never, entry)).toBe(false);
 	});
 });
 
