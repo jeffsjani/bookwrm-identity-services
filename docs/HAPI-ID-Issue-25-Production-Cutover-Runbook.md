@@ -1,6 +1,6 @@
 # HAPI ID Issue #25 Production Cutover Runbook
 
-**Status:** Final prepared candidate. Read-only production inspection and local certification are complete. No production writes, migrations, role changes, credential changes, release-branch pushes, or deployments are authorized by this runbook.
+**Status:** Cutover attempted and failed at runtime restriction validation. Application and credential rollback completed. The migration and role state remain additive and the live release branch is restored to `74d0aae2853e952e7b4385f90f0e6604c299bc2f`. No destructive data recovery was performed.
 
 ## Production target
 
@@ -78,6 +78,10 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ## Current decision
 
-**GO, pending explicit owner cutover authorization.**
+**FAIL — production cutover rolled back.**
 
-All material recovery, migration, test, candidate, credential-presence, rollback, live endpoint, and security preflight conditions have passed. The remaining action is owner authorization to execute the controlled production changes. No production cutover action has been performed.
+Execution passed preflight, created a fresh backup `13be7357-978c-4b47-a48f-60c6da66d161`, provisioned non-superuser migrator/runtime roles, migrated live schema to `1.5.0`, and deployed candidate `5d6b4fccf4cc0c674fe9beb1316768578145a59f`. Runtime validation found that the legacy B3 identity-link trigger write is denied as `42501` under `hapi_runtime`, preserving B3 continuity is a material blocker.
+
+The live `DATABASE_URL` was restored to the escrowed pre-cutover reference. Deployment `12a34f51-210e-4039-8159-566e8ee0a2ce` from baseline `74d0aae2853e952e7b4385f90f0e6604c299bc2f` succeeded; candidate deployment `00b8cba7-1366-4dd9-886f-6d5f621828e2` was removed. The release branch is restored to `74d0aae2853e952e7b4385f90f0e6604c299bc2f`. Live health, readiness, discovery and JWKS remain healthy; no live database row restore or data deletion was performed.
+
+Residual state: schema `1.5.0` and exactly one `1.5.0` migration record remain; `hapi_migrator` owns public and migrator/runtime roles remain non-superuser. A candidate fix must add or correct the trigger/runtime grant behavior for B3 link continuity, rerun local and live-safe restricted-role tests, and obtain a new cutover authorization before another production attempt.
