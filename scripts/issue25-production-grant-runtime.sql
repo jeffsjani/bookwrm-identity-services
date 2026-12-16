@@ -64,6 +64,7 @@ GRANT INSERT ON TABLE
   public.registration_evidence,
   public.identity_registration_audit,
   public.identity_claim_provenance,
+  public.identity_account_links,
   public.authenticator_login_transactions,
   public.privateid_webhook_diagnostics
 TO hapi_runtime;
