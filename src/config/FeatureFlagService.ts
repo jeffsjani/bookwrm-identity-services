@@ -85,6 +85,12 @@ export class FeatureFlagService {
 				return configuration.getFeatureFlag("HAPI_MAGICAL_LOGIN_UI_ENABLED", false);
 		}
 
+		// B8.2A: presentation-only Blue Wellness shell. Default OFF. It changes hosted-page styling
+		// only and does not enable Universal Login, providers, sessions or account capabilities.
+		isOneHapiBlueUiEnabled(): boolean {
+				return configuration.getFeatureFlag("HAPI_ONE_HAPI_BLUE_UI_ENABLED", false);
+		}
+
 		// Default-empty allowlist of OIDC client ids for which an unlinked Google identity may NOT
 		// register a new HAPI subject (sign-in succeeds only for an already linked identity).
 		isGoogleLinkOnlyClient(clientId: string): boolean {

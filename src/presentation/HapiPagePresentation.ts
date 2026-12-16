@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { HAPI_DESIGN_TOKENS } from "./HapiDesignSystem.js";
+import { renderOneHapiBlueAuthPage } from "./OneHapiBluePresentation.js";
 
 // Shared HAPI hosted-page visual system, extracted unchanged from Universal Login so Face Setup and
 // Universal Login render with one design language (logo, tokens, typography, OTP control, busy state).
@@ -148,6 +149,7 @@ export type HapiPageInput = {
 	formActionSelf?: boolean;
 	connectSelf?: boolean;
 	universal?: boolean;
+	oneHapiBlue?: boolean;
 };
 
 // Shared HAPI hosted-page shell (Universal Login and Face Setup). Inline styles/scripts are nonce-bound.
@@ -155,6 +157,12 @@ export function renderHapiPage(input: HapiPageInput): RenderedHapiPage {
 	const { title, heading, body, script, brand } = input;
 	const nonce = randomBytes(16).toString("base64");
 	const scriptNonce = script ? randomBytes(16).toString("base64") : undefined;
+	if (input.oneHapiBlue) {
+		return renderOneHapiBlueAuthPage({
+			title, heading, body, script, brandName: brand?.brandName,
+			appearance: "system", formActionSelf: input.formActionSelf, connectSelf: input.connectSelf,
+		});
+	}
 	if (input.universal) {
 		const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeHtml(title)}</title><style nonce="${nonce}">${UNIVERSAL_STYLE}</style></head>
 <body><header class="universal-header"><div class="universal-bar"><span class="hapi-wordmark">HAPI ID</span><span class="header-label">Secure sign-in</span></div></header><main class="universal-main"><div class="universal-card">${brand ? brandLogo(brand) : ""}<p class="universal-eyebrow">${brand ? `Continue to ${escapeHtml(brand.brandName)}` : "Your HAPI ID"}</p><h1>${escapeHtml(heading)}</h1>${body}</div><footer class="universal-footer">Secured by HAPI ID</footer></main>${script ? `<script nonce="${scriptNonce}">${script}</script>` : ""}</body></html>`;

@@ -1,0 +1,69 @@
+import { randomBytes } from "node:crypto";
+
+export type OneHapiAppearance = "light" | "dark" | "system";
+
+export type OneHapiBluePageInput = {
+	title: string;
+	heading: string;
+	body: string;
+	context?: string;
+	script?: string;
+	appearance?: OneHapiAppearance;
+	brandName?: string;
+	formActionSelf?: boolean;
+	connectSelf?: boolean;
+};
+
+export type OneHapiBluePage = {
+	html: string;
+	contentSecurityPolicy: string;
+};
+
+const STYLE = `
+:root{color-scheme:light;--hapi-primary:#006FC4;--hapi-primary-hover:#005AA3;--hapi-primary-active:#004A89;--hapi-navy:#071E49;--hapi-text:#334E68;--hapi-background:#EFF8FF;--hapi-sky:#B9E2FF;--hapi-aqua:#A8EDF4;--hapi-surface:#FFFFFF;--hapi-border:#D8E8F5;--hapi-focus:#0074D4;--hapi-success:#13795B;--hapi-error:#B42318}
+:root[data-hapi-appearance="dark"]{color-scheme:dark;--hapi-primary:#54CBFF;--hapi-primary-hover:#79D8FF;--hapi-primary-active:#3EB5E7;--hapi-navy:#F5FAFF;--hapi-text:#C5D9EC;--hapi-background:#071A2F;--hapi-sky:#1C4C70;--hapi-aqua:#2A7890;--hapi-surface:#102B45;--hapi-border:#244965;--hapi-focus:#8CE8FF;--hapi-success:#75D7AD;--hapi-error:#FFB4AB;--hapi-dark-primary:#54CBFF;--hapi-dark-accent:#8CE8FF;--hapi-dark-heading:#F5FAFF;--hapi-dark-text:#C5D9EC}
+@media(prefers-color-scheme:dark){:root[data-hapi-appearance="system"]{color-scheme:dark;--hapi-primary:#54CBFF;--hapi-primary-hover:#79D8FF;--hapi-primary-active:#3EB5E7;--hapi-navy:#F5FAFF;--hapi-text:#C5D9EC;--hapi-background:#071A2F;--hapi-sky:#1C4C70;--hapi-aqua:#2A7890;--hapi-surface:#102B45;--hapi-border:#244965;--hapi-focus:#8CE8FF;--hapi-success:#75D7AD;--hapi-error:#FFB4AB;--hapi-dark-primary:#54CBFF;--hapi-dark-accent:#8CE8FF;--hapi-dark-heading:#F5FAFF;--hapi-dark-text:#C5D9EC}:root[data-hapi-appearance="system"] .one-hapi-card button{color:#071A2F}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 8% 2%,color-mix(in srgb,var(--hapi-sky) 78%,transparent),transparent 27%),radial-gradient(circle at 91% 92%,color-mix(in srgb,var(--hapi-aqua) 42%,transparent),transparent 24%),var(--hapi-background);color:var(--hapi-text);font:16px/1.5 Inter,Open Sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+:root[data-hapi-appearance="dark"] body{background:radial-gradient(circle at 8% 2%,rgba(67,158,210,.20),transparent 28%),radial-gradient(circle at 88% 90%,rgba(51,159,174,.16),transparent 25%),var(--hapi-background)}
+.one-hapi-header{position:absolute;left:36px;right:36px;top:30px;display:flex;justify-content:space-between;align-items:center;color:var(--hapi-navy)}.one-hapi-wordmark{font-size:20px;font-weight:900;letter-spacing:-.03em}.one-hapi-context{font-size:12px;font-weight:800}
+.one-hapi-main{min-height:100vh;display:grid;place-items:center;padding:92px 20px 42px}.one-hapi-card{width:min(470px,calc(100vw - 32px));border:1px solid var(--hapi-border);border-radius:24px;background:var(--hapi-surface);box-shadow:0 24px 70px rgba(21,78,125,.13);padding:38px;position:relative}.one-hapi-card:before{content:"";position:absolute;left:32px;right:32px;top:-1px;height:3px;border-radius:0 0 999px 999px;background:linear-gradient(90deg,var(--hapi-primary),var(--hapi-aqua))}
+.one-hapi-eyebrow{display:flex;align-items:center;gap:8px;color:var(--hapi-primary);font-size:12px;font-weight:900;text-transform:uppercase;letter-spacing:.08em}.one-hapi-eyebrow:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--hapi-primary)}
+.one-hapi-card h1{margin:18px 0 10px;color:var(--hapi-navy);font-size:34px;line-height:1.1;letter-spacing:-.04em}.one-hapi-card p{line-height:1.55}.one-hapi-card form{margin:0}.one-hapi-card label{display:block;font-weight:800;margin:0 0 8px;color:var(--hapi-navy)}
+.one-hapi-card input[type=email],.one-hapi-card input[type=text]{width:100%;min-height:52px;padding:12px 14px;margin:0 0 14px;border:1px solid var(--hapi-border);border-radius:12px;background:var(--hapi-surface);color:var(--hapi-navy);font:inherit}
+.one-hapi-card button{width:100%;min-height:52px;padding:12px 16px;border:1px solid var(--hapi-primary);border-radius:12px;background:var(--hapi-primary);color:#fff;font:850 16px Inter,Open Sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
+:root[data-hapi-appearance="dark"] .one-hapi-card button{color:#071A2F}
+.one-hapi-card button:hover{background:var(--hapi-primary-hover)}.one-hapi-card button:active{background:var(--hapi-primary-active);transform:translateY(1px)}.one-hapi-card button.secondary,.one-hapi-card button.method-button{margin-top:10px;background:var(--hapi-surface);color:var(--hapi-navy);border-color:var(--hapi-border)}
+.one-hapi-card a,.one-hapi-card summary{color:var(--hapi-primary);font-weight:800}.one-hapi-card a:focus-visible,.one-hapi-card button:focus-visible,.one-hapi-card input:focus-visible,.one-hapi-card summary:focus-visible{outline:3px solid var(--hapi-focus);outline-offset:3px}
+.one-hapi-card .error,.one-hapi-card .notice{border-radius:12px;padding:12px 14px;border:1px solid var(--hapi-border);line-height:1.45}.one-hapi-card .error{background:color-mix(in srgb,var(--hapi-error) 8%,var(--hapi-surface));color:var(--hapi-error)}.one-hapi-card .notice{background:color-mix(in srgb,var(--hapi-success) 8%,var(--hapi-surface));color:var(--hapi-success)}
+.one-hapi-card .otp-code{text-align:center;font-size:22px;font-weight:850;letter-spacing:.28em}.one-hapi-footer{text-align:center;margin:18px 0 0;font-size:12px;color:var(--hapi-text)}
+@media(max-width:700px){.one-hapi-header{left:18px;right:18px;top:18px}.one-hapi-context{display:none}.one-hapi-main{padding:76px 16px 24px}.one-hapi-card{padding:26px 20px;border-radius:20px}.one-hapi-card h1{font-size:30px}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+:root[data-hapi-appearance="dark"] .one-hapi-card button:not(.secondary):not(.method-button){color:#071A2F}
+@media(prefers-color-scheme:dark){:root[data-hapi-appearance="system"] .one-hapi-card button:not(.secondary):not(.method-button){color:#071A2F}}
+`;
+
+export function escapeOneHapiText(value: string): string {
+	return value.replace(/[&<>"']/g, character => ({
+		"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+	})[character]!);
+}
+
+export function renderOneHapiBlueAuthPage(input: OneHapiBluePageInput): OneHapiBluePage {
+	const nonce = randomBytes(16).toString("base64");
+	const scriptNonce = input.script ? randomBytes(16).toString("base64") : undefined;
+	const appearance = input.appearance ?? "system";
+	const context = input.context ? `<p class="one-hapi-eyebrow">${escapeOneHapiText(input.context)}</p>` : "";
+	const brandContext = input.brandName
+		? `<span class="one-hapi-context">Continue to ${escapeOneHapiText(input.brandName)}</span>`
+		: `<span class="one-hapi-context">One HAPI ecosystem</span>`;
+	const html = `<!doctype html><html lang="en" data-hapi-appearance="${appearance}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${escapeOneHapiText(input.title)}</title><style nonce="${nonce}">${STYLE}</style></head>
+<body data-hapi-appearance="${appearance}">
+<header class="one-hapi-header"><span class="one-hapi-wordmark">HAPI ID</span>${brandContext}</header>
+<main class="one-hapi-main"><article class="one-hapi-card">${context}<h1>${escapeOneHapiText(input.heading)}</h1>${input.body}</article></main>
+${input.script ? `<script nonce="${scriptNonce}">${input.script}</script>` : ""}
+</body></html>`;
+	return {
+		html,
+		contentSecurityPolicy: `default-src 'none'; style-src 'nonce-${nonce}';${scriptNonce ? ` script-src 'nonce-${scriptNonce}';` : ""}${input.connectSelf ? " connect-src 'self';" : ""} base-uri 'none';${input.formActionSelf ? " form-action 'self';" : ""} frame-ancestors 'none'`,
+	};
+}
