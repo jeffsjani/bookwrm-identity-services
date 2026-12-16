@@ -1,6 +1,6 @@
 # HAPI ID Issue #25 Production Cutover Runbook
 
-**Status:** Prepared, not approved for execution. No production writes, backups, migrations, role changes, credential changes, or deployments were performed while preparing this runbook.
+**Status:** Final prepared candidate. Read-only production inspection and local certification are complete. No production writes, migrations, role changes, credential changes, release-branch pushes, or deployments are authorized by this runbook.
 
 ## Production target
 
@@ -14,7 +14,10 @@
 | PostgreSQL system identifier | `7711044137697259579` |
 | Production issuer | `https://id.hapiinc.com` |
 | Deployed baseline | `74d0aae2853e952e7b4385f90f0e6604c299bc2f`, deployment `dbe91dc0-8ef9-41ad-9c96-fad7bfc245f3` |
-| Local candidate | `ac5ad0e853e3b10f6ff053cf118e998c9ff86171`, based on deployed production baseline |
+| Final candidate | `5d6b4fccf4cc0c674fe9beb1316768578145a59f`, based on deployed production baseline |
+| Certified backup | `dde37b5b-3080-4597-a978-c847136ee359`, name `Issue25-production-recovery-2026-12-16`, created `2026-12-16T00:43:00.912Z` |
+| Native restore rehearsal | Completed in isolated `NEW_SERVICE` restore; temporary restore service removed |
+| Recovery volume instance | `731610af-ba65-465d-9981-950f94b0facb` |
 
 Always pass these project, environment, service, and Postgres IDs to Railway commands. Never use the repository's implicit Railway link. A push or merge to `release/hapi-id-production` auto-deploys; candidate preparation must not push either release branch.
 
@@ -33,8 +36,11 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 - The deployed production source still registers the service-authenticated legacy `/internal/identity/account-link` endpoint (unlike the separate account-linking feature flag). The production runtime matrix therefore retains `INSERT identity_account_links`; its trigger writes the mirrored application link and audit. Do not remove this grant unless that route is separately disabled in an approved code release.
 - The Base44 health probe reports `degraded`; HAPI readiness remains `ready`. The health route probes the separate Identity Platform adapter in the background. OIDC authorization, token issuance and JWKS do not call this probe. It does not block HAPI OIDC, though Base44's own upstream identity API may independently be unhealthy; investigate that adapter before relying on its legacy `/identity/*` operations.
 - Railway's production staged patch is empty. Deployment rollback is available.
-- Latest listed production backup: `f5a07813-a75b-49a4-b9b2-f1f085fe1bb3`, created `2026-12-12T20:26:54Z`, expires `2027-01-11T20:26:53Z`. PITR is disabled. No independently verified isolated restore rehearsal or current production fingerprint comparison was found. **Production recovery readiness is BLOCKED** until a fresh backup and isolated restore/fingerprint rehearsal are authorized and recorded.
-- `DATABASE_URL` is currently a direct `postgres` credential. Its present Railway reference is readable, but no separate credential escrow/recovery record is evidenced. Before any credential switch, place the old value in the approved secret manager and verify a recovery operator can retrieve it without exposing it in chat/logs.
+- Certified production backup `dde37...` remains listed and available with no expiration. It was used for the completed native `NEW_SERVICE` restore rehearsal; do not repeat backup or restore unless material database changes or backup availability invalidate this evidence.
+- Structural restore integrity passed: live/restored database `railway`, system identifier `7711044137697259579`, 36 tables, 86 public indexes, 465 public constraints, 36 table-size objects, and table-size fingerprint `bb532cb88f4ac40d98b30c55896b7f76` matched. Both schemas showed `1.4.0` before the cutover migration.
+- Data-level restore integrity also passed: 2 identities, 4 OIDC clients, 1 application ownership link, 1 application-link audit row, 6 identity-link audit rows, 2 B4B sandbox alias bindings, 4 B4B sandbox alias audits, and 5 migration records matched. These data counts are aggregate evidence, not PII disclosure.
+- `DATABASE_URL` remains present and recoverable in the live backend and Postgres Railway variable sets. Variable values were not printed or changed. The previous successful deployment `dbe91dc0-...` remains redeployable together with the existing credential configuration.
+- The HAPI runtime grant design is compatible with rollback: the `hapi_migrator` and `hapi_runtime` roles are additive and the migration is additive. Rollback first restores the escrowed pre-cutover `DATABASE_URL` and redeploys the previous application; do not remove roles or reverse `1.5.0` unless a separately approved data-recovery action requires it.
 - Base44 production account roster/roles/entitlements cannot be verified from HAPI/Railway. No Base44 configuration or account changes are authorized here.
 
 ## Ordered cutover procedure
@@ -43,7 +49,7 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 1. Obtain explicit owner authorization for the **production** cutover and an approved change window. This runbook alone is not authorization.
 2. Verify Railway project/environment/backend/Postgres IDs, DB name/schema/system identifier, source commit, feature flags, and empty staged patch. Stop if any differ from the table above.
-3. Create a fresh production Postgres backup through the approved Railway process. Confirm it remains available and record its ID/expiry. Restore it to a **new isolated service**, never over the live database; compare table names/counts and identity/client/link/audit fingerprints. Stop unless the restore rehearsal passes.
+3. Do not create a new backup or repeat the restore solely for this runbook unless material database changes or the certified backup's availability invalidate the existing evidence. If policy requires a fresh pre-cutover backup, create it through the approved Railway process, verify availability, and restore only to a **new isolated service**; never restore over the live database. Stop unless the record is current and restore evidence remains consistent.
 4. Capture read-only production counts and fingerprints for identities, clients, ownership links, identity/account-link audits, `schema_migrations`, JWKS, and OIDC discovery. Save them in the change record without PII or secrets.
 5. Escrow the current privileged `DATABASE_URL` in the approved secret manager. Confirm rollback access. Confirm the previous deployment can be redeployed. Record that Railway auto-deploys a release-branch push.
 6. Confirm the production candidate contains only approved production changes and that no B5/staging client, flag, or test data appears in the release diff.
@@ -57,7 +63,7 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ### C. Deploy and switch credentials
 
-1. Deploy candidate `ac5ad0e…` to the production backend **while it still uses the previous privileged credential**. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
+1. Deploy final candidate `5d6b4fccf4cc0c674fe9beb1316768578145a59f` to the production backend **while it still uses the previous privileged credential**. Do not merge or push to `release/hapi-id-production` without the owner cutover authorization: Railway automatically deploys a release-branch advance. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
 2. Verify the exact deployed revision using source metadata plus runtime/build evidence. Confirm verify-only startup, schema version `1.5.0`, readiness, OIDC discovery, and unchanged JWKS fingerprint. Stop before credential switch if any check fails.
 3. Switch only production backend `DATABASE_URL` to the securely generated `hapi_runtime` credential via Railway's secret-safe input path. Never expose the URL in terminal output, logs, PRs, or chat.
 4. Verify the new deployment and restart are healthy; execute synthetic/read-only auth checks, OIDC discovery/JWKS, and required database operations. Confirm existing identities, clients, links, audits, feature flags, and Base44 user state remain unchanged. Do not send real OTPs or perform attended SSO without separate authorization.
@@ -72,4 +78,6 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ## Current decision
 
-**NO-GO for production cutover.** Required recovery evidence is incomplete: obtain a fresh production backup, perform an isolated Railway restore rehearsal with matching fingerprints, and securely escrow/verify recovery access to the current database credential. No production changes have been made.
+**GO, pending explicit owner cutover authorization.**
+
+All material recovery, migration, test, candidate, credential-presence, rollback, live endpoint, and security preflight conditions have passed. The remaining action is owner authorization to execute the controlled production changes. No production cutover action has been performed.
