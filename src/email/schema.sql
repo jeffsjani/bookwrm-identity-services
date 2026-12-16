@@ -53,6 +53,7 @@ BEGIN
 	IF NOT EXISTS (
 		SELECT 1 FROM pg_constraint WHERE conrelid='verification_challenges'::regclass
 		AND conname='verification_challenges_purpose_check'
+		AND pg_get_constraintdef(oid) LIKE '%AUTHENTICATION%'
 		AND pg_get_constraintdef(oid) LIKE '%SANDBOX_ALIAS%'
 	) THEN
 		ALTER TABLE verification_challenges DROP CONSTRAINT IF EXISTS verification_challenges_purpose_check;

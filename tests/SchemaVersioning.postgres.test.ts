@@ -11,6 +11,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 		let getPostgresPool: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").getPostgresPool;
 		let closePostgresPool: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").closePostgresPool;
 		let CURRENT_SCHEMA_VERSION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").CURRENT_SCHEMA_VERSION;
+		let SCHEMA_INSTALL_VERSION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").SCHEMA_INSTALL_VERSION;
 		let CURRENT_SCHEMA_DESCRIPTION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").CURRENT_SCHEMA_DESCRIPTION;
 
 		beforeAll(async () => {
@@ -21,6 +22,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 						getPostgresPool,
 						closePostgresPool,
 						CURRENT_SCHEMA_VERSION,
+						SCHEMA_INSTALL_VERSION,
 						CURRENT_SCHEMA_DESCRIPTION
 				} = await import("../src/identity/infrastructure/PostgresInfrastructure.js"));
 		});
@@ -91,7 +93,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 
 		it("reports the newest schema when migration timestamps are identical", async () => {
 				const pool = getPostgresPool();
-				await pool.query("UPDATE schema_migrations SET applied_at = '2026-01-01' WHERE version IN ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0')");
-				expect((await getSchemaVersionInfo()).schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+				await pool.query("UPDATE schema_migrations SET applied_at = '2026-01-01' WHERE version IN ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0')");
+				expect((await getSchemaVersionInfo()).schemaVersion).toBe(SCHEMA_INSTALL_VERSION);
 		});
 });
