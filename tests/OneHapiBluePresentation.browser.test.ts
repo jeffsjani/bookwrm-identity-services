@@ -22,15 +22,20 @@ it("renders light and dark One HAPI blue pages accessibly without horizontal ove
 	process.env[flag] = "true";
 	configuration.reload();
 	const app = Fastify();
-	app.get("/test", async (_request, reply) => {
+	app.get("/test", async (request, reply) => {
+		const query = request.query as { appearance?: "light" | "dark" | "system" };
+		const appearance = query.appearance ?? "system";
 		const rendered = renderOneHapiBlueAuthPage({
 			title: "Synthetic HAPI sign-in",
 			heading: "Welcome to HAPI ID",
 			context: "Sign in to Elite+",
 			body: `<p>One identity. A world of possibilities.</p>
 <form><label for="email">Email address</label><input id="email" type="email" autocomplete="email" required>
-<button type="submit">Continue with Email</button></form>`,
-			appearance: "system",
+<button type="submit">Continue with Email</button></form>
+<button type="button" class="secondary">Use email instead</button>
+<button type="button" class="method-button"><span aria-hidden="true">G</span>Continue with Google</button>
+<button type="button" class="method-button">Continue with Apple</button>`,
+			appearance,
 		});
 		return reply.header("Content-Security-Policy", rendered.contentSecurityPolicy)
 			.type("text/html; charset=utf-8").send(rendered.html);
@@ -68,6 +73,82 @@ it("renders light and dark One HAPI blue pages accessibly without horizontal ove
 				await context.close();
 			}
 		}
+	} finally {
+		await browser.close();
+		await app.close();
+	}
+}, 60000);
+
+it("reports WCAG contrast ratios for Blue primary and secondary controls in light, dark and system themes", async () => {
+	process.env[flag] = "true";
+	configuration.reload();
+	const app = Fastify();
+	app.get("/contrast", async (request, reply) => {
+		const query = request.query as { appearance?: "light" | "dark" | "system" };
+		const appearance = query.appearance ?? "system";
+		const rendered = renderOneHapiBlueAuthPage({
+			title: "Contrast test",
+			heading: "Welcome to HAPI ID",
+			context: "Sign in to Elite+",
+			appearance,
+			body: `<button class="primary" type="button">Continue with Email</button>
+<button class="secondary" type="button">Use email instead</button>
+<button class="method-button" type="button">Continue with Google</button>
+<button class="method-button" type="button">Continue with Apple</button>
+<button class="method-button" type="button">Continue with Passkey</button>`,
+		});
+		return reply.header("Content-Security-Policy", rendered.contentSecurityPolicy)
+			.type("text/html; charset=utf-8").send(rendered.html);
+	});
+	const address = await app.listen({ host: "127.0.0.1", port: 0 });
+	const browser = await chromium.launch({ headless: true });
+	const results: Array<{ theme: string; control: string; foreground: string; background: string; ratio: number }> = [];
+	try {
+		for (const theme of ["light", "dark", "system"] as const) {
+			const context = await browser.newContext({
+				viewport: { width: 390, height: 844 },
+				colorScheme: theme === "system" ? "dark" : theme,
+				reducedMotion: "reduce",
+			});
+			const page = await context.newPage();
+			await page.goto(`${address}/contrast?appearance=${theme}`);
+			const ratios = await page.evaluate(() => {
+				const parse = (value: string) => {
+					const rgb = value.match(/rgba?\(([^)]+)\)/)?.[1].split(",").map(part => Number(part.trim()));
+					return rgb && rgb.length >= 3 ? [rgb[0], rgb[1], rgb[2]] as number[] : [0, 0, 0] as number[];
+				};
+				const luminance = (rgb: number[]) => {
+					const values = rgb.map(channel => {
+						const scaled = channel / 255;
+						return scaled <= 0.03928 ? scaled / 12.92 : Math.pow((scaled + 0.055) / 1.055, 2.4);
+					});
+					return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2];
+				};
+				const contrast = (foreground: string, background: string) => {
+					const fg = luminance(parse(foreground));
+					const bg = luminance(parse(background));
+					const lighter = Math.max(fg, bg);
+					const darker = Math.min(fg, bg);
+					return (lighter + 0.05) / (darker + 0.05);
+				};
+				return [...document.querySelectorAll<HTMLButtonElement>("button")].map(button => {
+					const style = getComputedStyle(button);
+					return {
+						control: (button.textContent || "").trim(),
+						foreground: style.color,
+						background: style.backgroundColor,
+						ratio: contrast(style.color, style.backgroundColor),
+					};
+				});
+			});
+			for (const ratio of ratios) results.push({ theme, control: ratio.control, foreground: ratio.foreground, background: ratio.background, ratio: ratio.ratio });
+			for (const ratio of ratios) {
+				const minimum = ratio.control.toLowerCase().includes("continue") ? 4.5 : 4.5;
+				expect(ratio.ratio, `${theme} ${ratio.control}`).toBeGreaterThanOrEqual(minimum);
+			}
+			await context.close();
+		}
+		console.log("HAPI_BLUE_CONTROL_CONTRAST="+JSON.stringify(results));
 	} finally {
 		await browser.close();
 		await app.close();

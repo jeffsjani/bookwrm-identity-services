@@ -50,6 +50,14 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 		? `<form method="post" action="/login/federated/google">${csrfField(input.csrf)}<button type="submit" class="${premium ? "method-button google" : "secondary"}">${premium ? HAPI_ICONS.Google : ""}Continue with Google</button></form>` : "";
 	const face = faceAvailable
 		? `<form method="post" action="/login/face">${csrfField(input.csrf)}<button type="submit" class="secondary">Continue with Face</button></form>` : "";
+	const blueEmail = input.emailAvailable
+		? `<form method="get" action="/login/email"><button type="submit" class="${oneHapiBlue ? "method-button" : (continueAs ? "secondary" : "")}">${HAPI_ICONS.Email}Continue with Email</button></form>` : "";
+	const blueApple = input.appleAvailable
+		? `<form method="post" action="/login/federated/apple">${csrfField(input.csrf)}<button type="submit" class="method-button">${HAPI_ICONS.Apple}Continue with Apple</button></form>` : "";
+	const blueGoogle = input.googleAvailable
+		? `<form method="post" action="/login/federated/google">${csrfField(input.csrf)}<button type="submit" class="method-button google">${HAPI_ICONS.Google}Continue with Google</button></form>` : "";
+	const blueFace = faceAvailable
+		? `<form method="post" action="/login/face">${csrfField(input.csrf)}<button type="submit" class="secondary">Continue with Face</button></form>` : "";
 	if (input.passkeyAvailable) {
 		const script = `${webauthnBrowserBundle()}
 (() => {
@@ -59,7 +67,7 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 	const csrf = document.querySelector('#passkey-login input[name="csrf"]').value;
 	const authenticate = async (purpose) => {
 		button.disabled = true;
-		manage.disabled = true;
+		if (manage) manage.disabled = true;
 		try {
 			const headers = { "Content-Type": "application/json" };
 			const options = await fetch("/login/passkey/auth/options", { method: "POST", headers, body: JSON.stringify({ csrf, ...(purpose ? { purpose } : {}) }) });
@@ -71,16 +79,17 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 		} catch {
 			status.textContent = "Passkey sign-in could not be completed. Choose another method or try again.";
 			button.disabled = false;
-			manage.disabled = false;
+			if (manage) manage.disabled = false;
 		}
 	};
 	button.addEventListener("click", () => authenticate());
-	manage.addEventListener("click", () => authenticate("manage"));
+	if (manage) manage.addEventListener("click", () => authenticate("manage"));
 })();`;
 		const passkey = `<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="${premium ? "method-button" : "secondary"}">${premium ? HAPI_ICONS.Passkeys : ""}Continue with Passkey</button>
 ${premium ? "" : '<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button>'}</form><p id="passkey-login-status" role="status" aria-live="polite"></p>`;
 		if (oneHapiBlue) {
-			const choices = `${passkey}${email}${apple}${google}${face}`;
+			const bluePasskey = `<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="method-button">${HAPI_ICONS.Passkeys}Continue with Passkey</button></form>`;
+			const choices = `${bluePasskey}${blueEmail}${blueApple}${blueGoogle}${blueFace}`;
 			return renderHapiPage({
 				title: "Welcome to HAPI ID", heading: "Welcome to HAPI ID",
 				body: `${alert(input.error)}<p>One identity. A world of possibilities.</p>${continueAs}${continueAs ? `<details><summary>Use another account</summary>${choices}</details>` : choices}${manage}`,
@@ -98,7 +107,7 @@ ${premium ? "" : '<button id="passkey-manage-button" type="button" class="second
 ${continueAs}${email}${passkey}${apple}${google}${face}${manage}`, script, brand, connectSelf: true });
 	}
 	if (oneHapiBlue) {
-		const choices = `${email}${apple}${google}${face}`;
+		const choices = `${blueEmail}${blueApple}${blueGoogle}${blueFace}`;
 		return renderHapiPage({
 			title: "Welcome to HAPI ID", heading: "Welcome to HAPI ID",
 			body: `${alert(input.error)}<p>One identity. A world of possibilities.</p>${continueAs}${continueAs ? `<details><summary>Use another account</summary>${choices}</details>` : choices}${manage}`,
@@ -138,7 +147,7 @@ export function emailPage(input: { tenantName?: string; clientId?: string; csrf:
 		title: "Email sign-in | HAPI ID", heading: "Welcome to HAPI ID", brand, oneHapiBlue: true,
 		body: `${alert(input.error)}<p class="one-hapi-eyebrow">Continue to ${brand ? escapeHtml(brand.brandName) : "HAPI ID"}</p><h2>Your email address</h2><p>We'll send you a secure code to continue.</p><form method="post" action="/login/email">${csrfField(input.csrf)}
 <label for="email">Email address</label><input id="email" name="email" type="email" autocomplete="email" maxlength="320" required autofocus>
-<button type="submit">Send secure code</button></form><p><a href="/login">Choose another way to sign in</a></p>`,
+<button type="submit">${HAPI_ICONS.Email} Send secure code</button></form><p><a href="/login">Choose another way to sign in</a></p>`,
 	});
 	if (featureFlags.isMagicalLoginUiEnabled()) return renderHapiPage({ title: "Email sign-in | HAPI ID", heading: "Your email address", brand, universal: true,
 		body: `${alert(input.error)}<p>We'll send you a one-time code to continue.</p><form method="post" action="/login/email">${csrfField(input.csrf)}

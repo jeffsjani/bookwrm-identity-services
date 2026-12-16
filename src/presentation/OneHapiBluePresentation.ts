@@ -44,6 +44,8 @@ const STYLE = `
 .one-hapi-card button{width:100%;min-height:52px;padding:12px 16px;border:1px solid var(--hapi-primary);border-radius:12px;background:var(--hapi-primary);color:#fff;font:850 16px Inter,Open Sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
 :root[data-hapi-appearance="dark"] .one-hapi-card button{color:#071A2F}
 .one-hapi-card button:hover{background:var(--hapi-primary-hover)}.one-hapi-card button:active{background:var(--hapi-primary-active);transform:translateY(1px)}.one-hapi-card button.secondary,.one-hapi-card button.method-button{margin-top:10px;background:var(--hapi-surface);color:var(--hapi-navy);border-color:var(--hapi-border)}
+:root[data-hapi-appearance="dark"] .one-hapi-card button.secondary,:root[data-hapi-appearance="dark"] .one-hapi-card button.method-button{background:var(--hapi-surface);color:#F5FAFF;border-color:var(--hapi-border)}
+@media(prefers-color-scheme:dark){:root[data-hapi-appearance="system"] .one-hapi-card button.secondary,:root[data-hapi-appearance="system"] .one-hapi-card button.method-button{background:var(--hapi-surface);color:#F5FAFF;border-color:var(--hapi-border)}}
 .one-hapi-card a,.one-hapi-card summary{color:var(--hapi-primary);font-weight:800}.one-hapi-card a:focus-visible,.one-hapi-card button:focus-visible,.one-hapi-card input:focus-visible,.one-hapi-card summary:focus-visible{outline:3px solid var(--hapi-focus);outline-offset:3px}
 .one-hapi-card .error,.one-hapi-card .notice{border-radius:12px;padding:12px 14px;border:1px solid var(--hapi-border);line-height:1.45}.one-hapi-card .error{background:color-mix(in srgb,var(--hapi-error) 8%,var(--hapi-surface));color:var(--hapi-error)}.one-hapi-card .notice{background:color-mix(in srgb,var(--hapi-success) 8%,var(--hapi-surface));color:var(--hapi-success)}
 .one-hapi-card .otp-code{text-align:center;font-size:22px;font-weight:850;letter-spacing:.28em}.one-hapi-consent-copy{display:grid;gap:4px;margin:16px 0;padding:14px;border:1px solid var(--hapi-border);border-radius:12px;background:color-mix(in srgb,var(--hapi-sky) 10%,var(--hapi-surface));font-size:14px}.one-hapi-footer{text-align:center;margin:18px 0 0;font-size:12px;color:var(--hapi-text)}
@@ -103,6 +105,9 @@ export function renderOneHapiBlueAccountPage(input: OneHapiBlueAccountInput): On
 	const methodRows = input.methods.map(method =>
 		`<div class="row"><span class="row-name">${escapeOneHapiText(method.name)}</span><span class="status">${escapeOneHapiText(method.status)}</span></div>`
 	).join("");
+	const managementLink = input.securityCenterEnabled
+		? `<div class="row"><span class="row-name">Passkeys & sign-in methods</span><a href="/account/security">Manage passkeys</a></div>`
+		: "";
 	const securityLink = input.securityCenterEnabled
 		? `<a href="/account/security">Security Center</a>` : "";
 	const applicationsLink = input.connectedApplicationsEnabled
@@ -110,7 +115,7 @@ export function renderOneHapiBlueAccountPage(input: OneHapiBlueAccountInput): On
 	const body = `<!doctype html><html lang="en" data-hapi-appearance="${appearance}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>My HAPI ID</title><style nonce="${nonce}">${ACCOUNT_STYLE}</style></head>
 <body><main class="account-shell"><div class="account-top"><span class="wordmark">HAPI ID</span><span class="appearance-label">Personal account</span></div>
 <header class="account-header"><div class="avatar">${escapeOneHapiText(name ? name.split(/\s+/).map(part => part[0]).join("").slice(0, 2).toUpperCase() : "H")}</div><div><h1>${nameMarkup}</h1><p>${emailMarkup}${email ? " · Verified" : ""}</p></div></header>
-<div class="account-grid"><div class="stack"><section class="panel"><h2>Sign-in methods</h2>${methodRows || '<div class="row"><span class="row-name">No available methods</span></div>'}</section><section class="panel"><h2>Account access</h2>${securityLink}${applicationsLink}</section></div>
+<div class="account-grid"><div class="stack"><section class="panel"><h2>Sign-in methods</h2>${methodRows || '<div class="row"><span class="row-name">No available methods</span></div>'}${managementLink}</section><section class="panel"><h2>Account access</h2>${securityLink}${applicationsLink}</section></div>
 <div class="stack"><section class="panel"><h2>Active sessions</h2><div class="row"><span class="row-name">This browser</span><span class="status">Active</span></div><div class="row"><span class="row-name">Other active sessions</span><span>${input.activeSessionCount}</span></div></section><section class="panel"><h2>Sign out</h2><form method="post" action="/account/logout"><input type="hidden" name="csrf" value="${escapeOneHapiText(input.csrf)}"><button type="submit">Sign out of HAPI ID</button></form></section></div></div></main></body></html>`;
 	return {
 		html: body,
