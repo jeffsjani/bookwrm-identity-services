@@ -13,6 +13,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 		let CURRENT_SCHEMA_VERSION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").CURRENT_SCHEMA_VERSION;
 		let SCHEMA_INSTALL_VERSION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").SCHEMA_INSTALL_VERSION;
 		let CURRENT_SCHEMA_DESCRIPTION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").CURRENT_SCHEMA_DESCRIPTION;
+		let B3_TRIGGER_REPAIR_DESCRIPTION: typeof import("../src/identity/infrastructure/PostgresInfrastructure.js").B3_TRIGGER_REPAIR_DESCRIPTION;
 
 		beforeAll(async () => {
 				process.env.DATABASE_URL = databaseUrl;
@@ -23,7 +24,8 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 						closePostgresPool,
 						CURRENT_SCHEMA_VERSION,
 						SCHEMA_INSTALL_VERSION,
-						CURRENT_SCHEMA_DESCRIPTION
+					CURRENT_SCHEMA_DESCRIPTION,
+					B3_TRIGGER_REPAIR_DESCRIPTION
 				} = await import("../src/identity/infrastructure/PostgresInfrastructure.js"));
 				await ensureIdentitySchema();
 		});
@@ -35,7 +37,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 		it("creates schema_migrations and inserts exactly one row for the current version on a fresh database", async () => {
 				const pool = getPostgresPool();
 				// Simulate a fresh database from the migrations table's perspective.
-				await pool.query("DELETE FROM schema_migrations WHERE version = $1", [CURRENT_SCHEMA_VERSION]);
+				await pool.query("DELETE FROM schema_migrations WHERE version = $1", [SCHEMA_INSTALL_VERSION]);
 
 				// This test file gets its own isolated module instance, so ensureIdentitySchema()
 				// runs its real bootstrap path here, not a no-op from a prior call.
@@ -43,14 +45,14 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 
 				const result = await pool.query<{ version: string; description: string }>(
 						"SELECT version, description FROM schema_migrations WHERE version = $1",
-						[CURRENT_SCHEMA_VERSION]
+						[SCHEMA_INSTALL_VERSION]
 				);
 
 				expect(result.rows).toHaveLength(1);
-				expect(result.rows[0].description).toBe(CURRENT_SCHEMA_DESCRIPTION);
+				expect(result.rows[0].description).toBe(B3_TRIGGER_REPAIR_DESCRIPTION);
 
 				const info = await getSchemaVersionInfo();
-				expect(info.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+				expect(info.schemaVersion).toBe(SCHEMA_INSTALL_VERSION);
 				expect(info.migrationStatus).toBe("current");
 		});
 
@@ -88,7 +90,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 				const { identityAdministrationService } = await import("../src/identity/IdentityAdministrationService.js");
 				const health = await identityAdministrationService.getHealth();
 
-				expect(health.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+				expect(health.schemaVersion).toBe(SCHEMA_INSTALL_VERSION);
 				expect(health.migrationStatus).toBe("current");
 		});
 
@@ -100,7 +102,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 					 ON CONFLICT (version) DO NOTHING`,
 					[SCHEMA_INSTALL_VERSION, "Identity schema install", new Date()]
 				);
-				await pool.query("UPDATE schema_migrations SET applied_at = '2026-01-01' WHERE version IN ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0')");
+				await pool.query("UPDATE schema_migrations SET applied_at = '2026-01-01' WHERE version IN ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.5.1')");
 				expect((await getSchemaVersionInfo()).schemaVersion).toBe(SCHEMA_INSTALL_VERSION);
 		});
 });

@@ -109,10 +109,12 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 								await exited;
 						}
 				}));
+				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link()`);
 		});
 
 		afterAll(async () => {
 				for (const schema of schemas) await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link()`);
 				for (const role of roles) await admin.query(`DROP ROLE ${role}`);
 				await admin.end();
 		});
@@ -138,7 +140,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						await migrate(roleUrl(owner).toString());
 						await migrate(roleUrl(owner).toString());
 						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
-								SET search_path = pg_catalog, ${schema}`);
+								SET search_path = pg_catalog, ${schema}, pg_temp`);
 						await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime};
 								GRANT SELECT ON ALL TABLES IN SCHEMA ${schema} TO ${runtime}`);
 						const runtimeDb = roleUrl(runtime);
@@ -221,6 +223,75 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				}
 		}, 35_000);
 
+		it("upgrades an existing 1.5.0 database to the 1.5.1 trigger repair idempotently", async () => {
+				const { url, pool } = await newSchema();
+				try {
+						const owner = `owner_${randomUUID().replaceAll("-", "")}`;
+						const runtime = `runtime_${randomUUID().replaceAll("-", "")}`;
+						const password = randomUUID();
+						for (const role of [owner, runtime]) {
+								await admin.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+								roles.push(role);
+						}
+						const schema = schemas.at(-1)!;
+						await admin.query(`ALTER SCHEMA ${schema} OWNER TO ${owner}`);
+						const roleUrl = (role: string) => {
+								const u = new URL(url);
+								u.username = role;
+								u.password = password;
+								return u.toString();
+						};
+						await migrate(roleUrl(owner));
+
+						await pool.query(`DELETE FROM schema_migrations WHERE version = '1.5.1'`);
+						await pool.query(`INSERT INTO schema_migrations (version, description, applied_at)
+								VALUES ('1.5.0', 'Passkey display names (V2-E)', now())
+								ON CONFLICT (version) DO NOTHING`);
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() OWNER TO ${owner}`);
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY INVOKER`);
+
+						const subjectId = randomUUID();
+						await pool.query(`INSERT INTO identity_subjects
+								(id,oidc_subject,primary_provider,primary_provider_subject,status,created_at,updated_at)
+								VALUES ($1,$2,'SYNTHETIC',$3,'ACTIVE',now(),now())`,
+								[subjectId, randomUUID(), randomUUID()]);
+						const app = await pool.query<{ id: string }>("SELECT id FROM applications WHERE application_key='BOOKWRM' LIMIT 1");
+						expect(app.rows).toHaveLength(1);
+						const applicationId = app.rows[0].id;
+						const linkId = randomUUID();
+						await pool.query(`INSERT INTO application_account_links
+								(id,identity_subject_id,application_id,external_account_id,status,created_at,updated_at)
+								VALUES ($1,$2,$3,$4,'active',now(),now())`,
+								[linkId, subjectId, applicationId, `preserved-${randomUUID()}`]);
+						await pool.query(`INSERT INTO application_account_link_audit
+								(id,identity_subject_id,application_id,external_account_id,authority,request_id,result)
+								VALUES ($1,$2,$3,$4,'BOOKWRM_SERVICE_CONTINUITY',$5,'preserved')`,
+								[randomUUID(), subjectId, applicationId, `preserved-${randomUUID()}`, randomUUID()]);
+
+						await migrate(roleUrl(owner));
+						await migrate(roleUrl(owner));
+
+						const repair = await pool.query(`SELECT
+								(SELECT count(*)::int FROM schema_migrations WHERE version='1.5.1') AS v151,
+								(SELECT count(*)::int FROM schema_migrations WHERE version='1.5.0') AS v150,
+								(SELECT p.prosecdef FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+								 WHERE n.nspname=$1 AND p.proname='mirror_bookwrm_account_link') AS definer,
+								(SELECT pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+								 WHERE n.nspname=$1 AND p.proname='mirror_bookwrm_account_link') AS function_owner,
+								(SELECT count(*)::int FROM application_account_links WHERE id=$2) AS preserved_links,
+								(SELECT count(*)::int FROM application_account_link_audit WHERE identity_subject_id=$3) AS preserved_audits`,
+							[schema, linkId, subjectId]);
+						expect(repair.rows[0]).toMatchObject({ v151: 1, v150: 1, definer: true, function_owner: owner, preserved_links: 1, preserved_audits: 1 });
+						const functionConfig = await pool.query<{ config: string[] }>(
+							"SELECT proconfig AS config FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname='mirror_bookwrm_account_link'",
+							[schema]);
+						expect(functionConfig.rows[0].config.join(",")).toContain("search_path=pg_catalog");
+						expect(functionConfig.rows[0].config.join(",")).toContain("pg_temp");
+				} finally {
+						await pool.end();
+				}
+		}, 35_000);
+
 		it("reproduces and repairs the restricted B3 legacy-link trigger write", async () => {
 				const { url, pool } = await newSchema();
 				try {
@@ -242,7 +313,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						await migrate(roleUrl(owner));
 						await migrate(roleUrl(owner));
 						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
-								SET search_path = pg_catalog, ${schema}`);
+								SET search_path = pg_catalog, ${schema}, pg_temp`);
 						await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime};
 								GRANT SELECT ON TABLE ${schema}.applications, ${schema}.tenants, ${schema}.application_account_links TO ${runtime};
 								GRANT INSERT ON TABLE ${schema}.identity_account_links, ${schema}.identity_link_audit TO ${runtime}`);
@@ -280,7 +351,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						}
 
 						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
-								SET search_path = pg_catalog, ${schema}`);
+								SET search_path = pg_catalog, ${schema}, pg_temp`);
 						const corrected = new pg.Pool({ connectionString: runtimeDb });
 						try {
 								const externalId = `corrected-${randomUUID()}`;

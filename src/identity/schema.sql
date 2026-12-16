@@ -218,7 +218,7 @@ CREATE OR REPLACE FUNCTION mirror_bookwrm_account_link()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE app_id UUID;
 BEGIN

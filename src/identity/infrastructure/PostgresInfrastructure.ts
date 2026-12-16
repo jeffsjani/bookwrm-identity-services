@@ -18,14 +18,17 @@ let pool: pg.Pool | undefined;
 
 // Current Identity Registry schema version (Task 3, Sprint 5.1; bumped by HAPI ID V2-B, V2-C).
 export const CURRENT_SCHEMA_VERSION = "1.4.0";
-export const SCHEMA_INSTALL_VERSION = "1.5.0";
+export const SCHEMA_INSTALL_VERSION = "1.5.1";
 export const CURRENT_SCHEMA_DESCRIPTION = "Passkey display names (V2-E)";
+export const B3_TRIGGER_REPAIR_DESCRIPTION = "B3 account-link trigger security hardening";
 const PASSKEY_SCHEMA_VERSION = "1.3.0";
 const PASSKEY_SCHEMA_DESCRIPTION = "Passkey credential enrollment (V2-E)";
 const V2C_SCHEMA_VERSION = "1.2.0";
 const V2C_SCHEMA_DESCRIPTION = "Persistent HAPI sessions and refresh-token families (V2-C)";
 const V2B_SCHEMA_VERSION = "1.1.0";
 const V2B_SCHEMA_DESCRIPTION = "Universal identity federation foundation (V2-B)";
+const V150_SCHEMA_VERSION = "1.5.0";
+const V150_SCHEMA_DESCRIPTION = "Passkey display names (V2-E)";
 const INITIAL_SCHEMA_VERSION = "1.0.0";
 const INITIAL_SCHEMA_DESCRIPTION = "Initial Identity Registry";
 const IDENTITY_SCHEMA_MIGRATIONS = [
@@ -33,7 +36,9 @@ const IDENTITY_SCHEMA_MIGRATIONS = [
 		[V2B_SCHEMA_VERSION, V2B_SCHEMA_DESCRIPTION],
 		[V2C_SCHEMA_VERSION, V2C_SCHEMA_DESCRIPTION],
 		[PASSKEY_SCHEMA_VERSION, PASSKEY_SCHEMA_DESCRIPTION],
-		[CURRENT_SCHEMA_VERSION, CURRENT_SCHEMA_DESCRIPTION]
+		[CURRENT_SCHEMA_VERSION, CURRENT_SCHEMA_DESCRIPTION],
+		[V150_SCHEMA_VERSION, V150_SCHEMA_DESCRIPTION],
+		[SCHEMA_INSTALL_VERSION, B3_TRIGGER_REPAIR_DESCRIPTION]
 ] as const;
 
 const REQUIRED_UNVERSIONED_TABLES = [
@@ -68,7 +73,7 @@ export async function ensureIdentitySchema(client: PostgresClient = getPostgresP
 		const schemaDirectory = join(dirname(fileURLToPath(import.meta.url)), "..");
 		// Ordered, additive-only DDL files; each must remain individually idempotent.
 		// schema-sessions.sql precedes schema-refresh.sql: refresh_token_families references hapi_sessions.
-		for (const file of ["schema.sql", "schema-federation.sql", "schema-sessions.sql", "schema-refresh.sql", "schema-passkeys.sql"]) {
+		for (const file of ["schema.sql", "schema-federation.sql", "schema-sessions.sql", "schema-refresh.sql", "schema-passkeys.sql", "schema-b3-trigger.sql"]) {
 				const ddl = readFileSync(join(schemaDirectory, file), "utf8");
 				await client.query(ddl);
 		}
@@ -124,7 +129,7 @@ export async function getSchemaVersionInfo(client: PostgresClient = getPostgresP
 
 		return {
 				schemaVersion: latestVersion,
-				migrationStatus: [CURRENT_SCHEMA_VERSION, SCHEMA_INSTALL_VERSION].includes(latestVersion) ? "current" : "pending"
+				migrationStatus: [CURRENT_SCHEMA_VERSION, "1.5.0", SCHEMA_INSTALL_VERSION].includes(latestVersion) ? "current" : "pending"
 		};
 }
 

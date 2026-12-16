@@ -9,10 +9,12 @@ SELECT current_user = 'postgres'
    AND current_schema() = 'public'
    AND (SELECT system_identifier::text FROM pg_control_system()) = '7711044137697259579'
    AND (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE') = 36
-   AND (SELECT max(version) FROM public.schema_migrations) = '1.5.0'
+   AND (SELECT max(version) FROM public.schema_migrations) IN ('1.5.0','1.5.1')
    AND (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public') = 'hapi_migrator'
    AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hapi_migrator' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole)
    AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hapi_runtime' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole)
+   AND NOT pg_has_role('hapi_runtime', 'hapi_migrator', 'MEMBER')
+   AND NOT has_schema_privilege('hapi_runtime', 'public', 'CREATE')
    AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
               WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link'
                 AND p.prosecdef AND pg_get_userbyid(p.proowner) = 'hapi_migrator') AS target_ok
@@ -31,6 +33,9 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM hapi_runtime;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM hapi_runtime;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM hapi_runtime;
 REVOKE hapi_migrator FROM hapi_runtime;
+REVOKE EXECUTE ON FUNCTION public.mirror_bookwrm_account_link() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.mirror_bookwrm_account_link() FROM hapi_runtime;
+GRANT EXECUTE ON FUNCTION public.mirror_bookwrm_account_link() TO hapi_migrator;
 GRANT CONNECT ON DATABASE railway TO hapi_runtime;
 GRANT USAGE ON SCHEMA public TO hapi_runtime;
 
@@ -101,3 +106,6 @@ SELECT (SELECT has_schema_privilege('hapi_runtime', 'public', 'CREATE')) AS runt
          WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link') AS b3_trigger_security_definer,
        (SELECT pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
          WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link') AS b3_trigger_owner,
+       (SELECT count(*) FROM information_schema.routine_privileges
+         WHERE routine_schema = 'public' AND routine_name = 'mirror_bookwrm_account_link'
+           AND grantee = 'PUBLIC' AND privilege_type = 'EXECUTE') AS b3_public_execute_grants,
