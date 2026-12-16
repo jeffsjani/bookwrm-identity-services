@@ -14,7 +14,7 @@
 | PostgreSQL system identifier | `7711044137697259579` |
 | Production issuer | `https://id.hapiinc.com` |
 | Deployed baseline | `74d0aae2853e952e7b4385f90f0e6604c299bc2f`, deployment `dbe91dc0-8ef9-41ad-9c96-fad7bfc245f3` |
-| Corrected source candidate | `eb788dfb72521ac931deebae5775ab581e52f536`, based on deployed production baseline `74d0aae…` and including the B3 definer-trigger repair |
+| Corrected source candidate | `41af2e98e7c5aad61a10ab52b31f0d99578129fa`, reconciled from `eb788dfb72521ac931deebae5775ab581e52f536`, based on deployed production baseline `74d0aae…`, including the B3 definer-trigger repair and final migration/test/security hardening |
 | Original failed source candidate | `5d6b4fccf4cc0c674fe9beb1316768578145a59f` |
 | Certified backup | `dde37b5b-3080-4597-a978-c847136ee359`, name `Issue25-production-recovery-2026-12-16`, created `2026-12-16T00:43:00.912Z` |
 | Native restore rehearsal | Completed in isolated `NEW_SERVICE` restore; temporary restore service removed |
@@ -67,7 +67,7 @@ Production runtime grants intentionally do **not** include `UPDATE oidc_clients.
 
 ### C. Deploy and switch credentials
 
-1. Deploy corrected source candidate `eb788dfb72521ac931deebae5775ab581e52f536` to the production backend **while it still uses the previous privileged credential**. Do not merge or push to `release/hapi-id-production` without the owner cutover authorization: Railway automatically deploys a release-branch advance. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
+1. Deploy corrected source candidate `41af2e98e7c5aad61a10ab52b31f0d99578129fa` to the production backend **while it still uses the previous privileged credential**. Do not merge or push to `release/hapi-id-production` without the owner cutover authorization: Railway automatically deploys a release-branch advance. Because release pushes auto-deploy, use the protected PR/merge process; do not use an implicit `railway up` or push directly to the release branch.
 2. Verify the exact deployed revision using source metadata plus runtime/build evidence. Confirm verify-only startup, schema version `1.5.0`, readiness, OIDC discovery, and unchanged JWKS fingerprint. Stop before credential switch if any check fails.
 3. Before credential switch, prove the B3 trigger in a transaction that will be rolled back: insert one synthetic `identity_account_links` row under `hapi_runtime`, verify exactly one canonical link and audit row exist inside the transaction, verify direct canonical-link/audit mutation is denied, then `ROLLBACK`; confirm no synthetic row or audit remains. Switch only production backend `DATABASE_URL` to the securely generated `hapi_runtime` credential via Railway's secret-safe input path. Never expose the URL in terminal output, logs, PRs, or chat.
 4. Verify the new deployment and restart are healthy; execute synthetic/read-only auth checks, OIDC discovery/JWKS, and required database operations. Confirm existing identities, clients, links, audits, feature flags, and Base44 user state remain unchanged. Do not send real OTPs or perform attended SSO without separate authorization.
