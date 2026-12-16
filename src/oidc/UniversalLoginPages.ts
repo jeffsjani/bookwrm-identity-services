@@ -89,10 +89,12 @@ export function chooserPage(input: { tenantName?: string; clientId?: string; csr
 ${premium ? "" : '<button id="passkey-manage-button" type="button" class="secondary">Manage passkeys</button>'}</form><p id="passkey-login-status" role="status" aria-live="polite"></p>`;
 		if (oneHapiBlue) {
 			const bluePasskey = `<form id="passkey-login">${csrfField(input.csrf)}<button id="passkey-login-button" type="button" class="method-button">${HAPI_ICONS.Passkeys}Continue with Passkey</button></form>`;
-			const choices = `${bluePasskey}${blueEmail}${blueApple}${blueGoogle}${blueFace}`;
+		const choices = continueAs
+			? `${bluePasskey}${continueAs ? `<details><summary>Use another account</summary>${continueAs}${blueEmail}${blueApple}${blueGoogle}${blueFace}</details>` : ""}`
+			: `${blueEmail}${bluePasskey}${blueApple}${blueGoogle}${blueFace}`;
 			return renderHapiPage({
 				title: "Welcome to HAPI ID", heading: "Welcome to HAPI ID",
-				body: `${alert(input.error)}<p>One identity. A world of possibilities.</p>${continueAs}${continueAs ? `<details><summary>Use another account</summary>${choices}</details>` : choices}${manage}`,
+			body: `${alert(input.error)}<p>One identity. A world of possibilities.</p>${choices}${manage}`,
 				script, brand, oneHapiBlue: true, connectSelf: true,
 			});
 		}

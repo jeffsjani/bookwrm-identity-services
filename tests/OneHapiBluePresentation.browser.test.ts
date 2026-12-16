@@ -91,11 +91,13 @@ it("reports WCAG contrast ratios for Blue primary and secondary controls in ligh
 			heading: "Welcome to HAPI ID",
 			context: "Sign in to Elite+",
 			appearance,
-			body: `<button class="primary" type="button">Continue with Email</button>
+			body: `<label for="email">Email address</label><input id="email" type="email" value="maya@example.test">
+<button class="primary" type="button">Continue with Email</button>
 <button class="secondary" type="button">Use email instead</button>
 <button class="method-button" type="button">Continue with Google</button>
 <button class="method-button" type="button">Continue with Apple</button>
-<button class="method-button" type="button">Continue with Passkey</button>`,
+<button class="method-button" type="button">Continue with Passkey</button>
+<a href="/login">Choose another way</a>`,
 		});
 		return reply.header("Content-Security-Policy", rendered.contentSecurityPolicy)
 			.type("text/html; charset=utf-8").send(rendered.html);
@@ -131,13 +133,26 @@ it("reports WCAG contrast ratios for Blue primary and secondary controls in ligh
 					const darker = Math.min(fg, bg);
 					return (lighter + 0.05) / (darker + 0.05);
 				};
-				return [...document.querySelectorAll<HTMLButtonElement>("button")].map(button => {
-					const style = getComputedStyle(button);
+				const effectiveBackground = (control: HTMLElement) => {
+					let current: HTMLElement | null = control;
+					while (current) {
+						const background = getComputedStyle(current).backgroundColor;
+						if (!/rgba?\([^)]*,\s*0(?:\.0*)?\)/.test(background)) return background;
+						current = current.parentElement;
+					}
+					return "rgb(255, 255, 255)";
+				};
+				const controls = [...document.querySelectorAll<HTMLElement>("button,input,a")];
+				return controls.map(control => {
+					const style = getComputedStyle(control);
+					const label = control instanceof HTMLInputElement
+						? "Email input"
+						: (control.textContent || "").trim();
 					return {
-						control: (button.textContent || "").trim(),
+						control: label,
 						foreground: style.color,
-						background: style.backgroundColor,
-						ratio: contrast(style.color, style.backgroundColor),
+						background: effectiveBackground(control),
+						ratio: contrast(style.color, effectiveBackground(control)),
 					};
 				});
 			});

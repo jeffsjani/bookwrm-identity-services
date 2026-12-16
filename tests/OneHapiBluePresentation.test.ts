@@ -53,10 +53,40 @@ describe("One HAPI Blue Wellness presentation", () => {
 			clientId: "unknown-client",
 			csrf: "synthetic-csrf",
 			emailAvailable: true,
-			passkeyAvailable: false,
+			appleAvailable: true,
+			googleAvailable: true,
+			passkeyAvailable: true,
 		});
 		expect(page.html).toContain("Welcome to HAPI ID");
 		expect(page.html).toContain("--hapi-primary:#006FC4");
+		expect(page.html).toContain("Continue with Email");
+		expect(page.html).toContain("Continue with Apple");
+		expect(page.html).toContain("Continue with Google");
+		expect(page.html).toContain("Continue with Passkey");
+		expect(page.html).toContain('fill="#4285F4"');
+		expect(page.html).toContain('fill="#34A853"');
+		expect(page.html).toContain('fill="#FBBC05"');
+		expect(page.html).toContain('fill="#EA4335"');
+		expect(page.html).not.toContain("Manage passkeys");
+		expect(page.html.indexOf("Continue with Email")).toBeLessThan(page.html.indexOf("Continue with Passkey"));
+		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
+		configuration.reload();
+	});
+
+	it("puts passkeys first only for eligible returning-member chooser state", () => {
+		const previous = process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = "true";
+		configuration.reload();
+		const returning = chooserPage({
+			csrf: "synthetic-csrf",
+			emailAvailable: true,
+			passkeyAvailable: true,
+			continueAs: "maya@example.test",
+		});
+		expect(returning.html.indexOf("Continue with Passkey")).toBeLessThan(returning.html.indexOf("Continue as maya@example.test"));
+		expect(returning.html.indexOf("Continue with Passkey")).toBeLessThan(returning.html.indexOf("Continue with Email"));
+		expect(returning.html).not.toContain("Manage passkeys");
 		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
 		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
 		configuration.reload();
@@ -76,6 +106,8 @@ describe("One HAPI Blue Wellness presentation", () => {
 		expect(rendered.html).toContain("Maya Chen");
 		expect(rendered.html).toContain("maya.chen@example.invalid");
 		expect(rendered.html).toContain("Sign out of HAPI ID");
+		expect(rendered.html).toContain("Manage passkeys");
+		expect(rendered.html).toContain('href="/account/security"');
 		expect(rendered.html).toContain('data-hapi-appearance="dark"');
 		expect(rendered.html).not.toContain("HAPI Commerce memberships");
 		expect(rendered.contentSecurityPolicy).toContain("form-action 'self'");

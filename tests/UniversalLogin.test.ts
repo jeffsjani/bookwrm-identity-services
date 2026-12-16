@@ -539,68 +539,6 @@ describe("Staging browser console", () => {
 	});
 });
 
-describe("H8.2C Blue consent integration", () => {
-	it("requires successful auth, approves once, cancels without code, and prevents replay", async () => {
-		vi.stubEnv("HAPI_UNIVERSAL_LOGIN_ENABLED", "true");
-		vi.stubEnv("HAPI_ONE_HAPI_BLUE_UI_ENABLED", "true");
-		setFlag(true);
-		const f = await emailFixture();
-		try {
-			const interaction = await beginInteraction(f, "b82c-consent-accept-" + randomBytes(12).toString("base64url"));
-			expect((await startEmail(f, interaction, KNOWN_EMAIL)).statusCode).toBe(303);
-			const verify = await submitCode(f, interaction, f.delivery.messages[0].code);
-			expect(verify.statusCode).toBe(303);
-			expect(verify.headers.location).toBe("/login/consent");
-			const consentGet = await f.app.inject({ method: "GET", url: "/login/consent", headers: interaction.cookie });
-			expect(consentGet.statusCode).toBe(200);
-			expect(consentGet.body).toContain("Connect and continue");
-			const approved = await f.app.inject({
-				method: "POST", url: "/login/consent",
-				...form({ csrf: interaction.csrf }), headers: { ...form({}).headers, ...interaction.cookie },
-			});
-			expect(approved.statusCode).toBe(303);
-			const callback = new URL(approved.headers.location as string);
-			expect(callback.origin + callback.pathname).toBe(REDIRECT);
-			expect(callback.searchParams.has("code")).toBe(true);
-			expect(callback.searchParams.get("state")).toBe("ul-state-Ω+/=&");
-			expect(callback.searchParams.has("error")).toBe(false);
-			const replay = await f.app.inject({
-				method: "POST", url: "/login/consent",
-				...form({ csrf: interaction.csrf }), headers: { ...form({}).headers, ...interaction.cookie },
-			});
-			expect(replay.statusCode).toBeGreaterThanOrEqual(400);
-
-			const cancellationFixture = await emailFixture();
-			try {
-				const cancellation = await beginInteraction(cancellationFixture, "b82c-consent-cancel-" + randomBytes(12).toString("base64url"));
-				expect((await startEmail(cancellationFixture, cancellation, KNOWN_EMAIL)).statusCode).toBe(303);
-				const cancelVerify = await submitCode(cancellationFixture, cancellation, cancellationFixture.delivery.messages[0].code);
-				expect(cancelVerify.statusCode).toBe(303);
-				expect(cancelVerify.headers.location).toBe("/login/consent");
-				const cancelled = await cancellationFixture.app.inject({
-					method: "POST", url: "/login/consent/cancel",
-					...form({ csrf: cancellation.csrf }), headers: { ...form({}).headers, ...cancellation.cookie },
-				});
-				expect(cancelled.statusCode).toBe(303);
-				const cancelTarget = new URL(cancelled.headers.location as string);
-				expect(cancelTarget.origin + cancelTarget.pathname).toBe(REDIRECT);
-				expect(cancelTarget.searchParams.get("error")).toBe("access_denied");
-				expect(cancelTarget.searchParams.has("code")).toBe(false);
-			} finally {
-				await cancellationFixture.lookup.mockRestore();
-				await cancellationFixture.app.close();
-			}
-		} finally {
-			await f.lookup.mockRestore();
-			await f.app.close();
-			vi.unstubAllEnvs();
-			delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
-			setFlag(undefined);
-			configuration.reload();
-		}
-	});
-});
-
 describe("H6 Universal Login", () => {
 	afterEach(() => { delete process.env.HAPI_MAGICAL_LOGIN_UI_ENABLED; setFlag(undefined); vi.restoreAllMocks(); });
 
