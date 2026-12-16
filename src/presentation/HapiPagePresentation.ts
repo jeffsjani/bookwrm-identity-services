@@ -107,14 +107,39 @@ function brandTheme(brand: ClientBrand, nonce: string): string {
 	return `<style nonce="${nonce}">.bookwrm{${variables}}${BOOKWRM_STYLE}</style>`;
 }
 
-export const otpSubmitScript = (verifyingLabel = "Signing in") => `
+export const otpSubmitScript = (verifyingLabel = "Signing in", resendAfterSeconds = 0) => `
 (() => {
 	const otpForm = document.getElementById("otp-form");
 	const resendForm = document.getElementById("resend-form");
 	const continueButton = document.getElementById("otp-submit");
 	const resendButton = document.getElementById("resend-submit");
 	const status = document.getElementById("otp-status");
+	const resendStatus = document.getElementById("resend-status");
 	let submitting = false;
+	let resending = false;
+	let remaining = Math.max(0, Number(${JSON.stringify(resendAfterSeconds)}));
+	let countdown = null;
+	function updateResendCountdown() {
+		if (!resendButton || !resendStatus) return;
+		if (resending || submitting) return;
+		if (remaining <= 0) {
+			resendButton.disabled = false;
+			resendStatus.textContent = "You can request a new code now.";
+			if (countdown) clearInterval(countdown);
+			countdown = null;
+			return;
+		}
+		resendButton.disabled = true;
+		const minutes = Math.floor(remaining / 60);
+		const seconds = remaining % 60;
+		resendStatus.textContent = "You can request a new code in " +
+			(minutes > 0 ? String(minutes) + ":" : "0:") + String(seconds).padStart(2, "0");
+		remaining -= 1;
+	}
+	if (remaining > 0) {
+		updateResendCountdown();
+		countdown = setInterval(updateResendCountdown, 1000);
+	}
 	function submitOnce(event) {
 		if (submitting) {
 			event.preventDefault();
@@ -129,6 +154,7 @@ export const otpSubmitScript = (verifyingLabel = "Signing in") => `
 			continueButton.textContent = "${verifyingLabel}\\u2026";
 			status.textContent = "${verifyingLabel}\\u2026";
 		} else {
+			resending = true;
 			resendButton.textContent = "Sending a new code\\u2026";
 			status.textContent = "Sending a new code\\u2026";
 		}

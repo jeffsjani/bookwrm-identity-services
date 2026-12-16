@@ -235,6 +235,13 @@ export function interactiveEmailAuthentication(authentication: EmailAuthenticati
 			}
 			return authentication.resend(h1(authorized), challengeId);
 		},
+		async resendStatus(authorized, challengeId, mode) {
+			if (mode === "REGISTRATION") {
+				if (!registrationFlow?.registration) throw new EmailAuthenticationError();
+				return registrationFlow.verification.resendStatus(authorized.context, challengeId);
+			}
+			return authentication.resendStatus(h1(authorized), challengeId);
+		},
 		async verify(authorized, challengeId, code, mode) {
 			return verifyInteractiveEmail(authentication, authorized, challengeId, code, mode, registrationFlow);
 		},
@@ -284,7 +291,7 @@ async function verifyInteractiveEmail(authentication: EmailAuthenticationService
 		}
 		await options.verification.consume(authorized.context, proof.verificationId,
 			challenge.destinationNormalized, "AUTHENTICATION");
-		throw new EmailAuthenticationError();
+		throw new EmailAuthenticationError("NO_ELIGIBLE_IDENTITY", 401);
 	}
 	const { authenticationResult } = await authentication.verify(h1(authorized), challengeId, code);
 	return { mode: "AUTHENTICATION" as const, authenticationResult };

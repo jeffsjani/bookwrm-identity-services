@@ -15,6 +15,7 @@ import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthe
 import type { EmailOIDCHandoff } from "../authentication/EmailOIDCHandoff.js";
 import { EmailAuthenticationError } from "../authentication/email/EmailAuthenticationTypes.js";
 import { VerificationError } from "../email/VerificationChallenge.js";
+import { normalizeEmail } from "../email/EmailNormalizationService.js";
 
 import type { AuthenticationProvider, AuthenticatedUser, PendingAuthorizationContext } from "../authentication/AuthenticationProvider.js";
 import { isStagingConsoleInternalRequest } from "./StagingConsoleInternal.js";
@@ -118,6 +119,16 @@ function requiresVerifiedAlias(clientId: string): boolean {
 // B5.3A: the staging client never registers HAPI accounts and never offers passkeys mid-login.
 function isStagingAliasClient(clientId: string): boolean {
 	return clientId === STAGING_ALIAS_CLIENT_ID;
+}
+
+export function stagingAliasPrimaryMailboxApproved(
+	email: string,
+	subject: IdentitySubject | undefined,
+	entry: StagingAliasEnrollmentEntry | undefined
+): boolean {
+	if (!entry) return true;
+	if (!subject || subject.status !== "ACTIVE" || subject.primaryProvider !== "HAPI_EMAIL") return false;
+	return normalizeEmail(email) === normalizeEmail(subject.primaryProviderSubject);
 }
 
 export type StagingAliasEnrollmentEntry = {
@@ -2262,6 +2273,21 @@ export class OIDCService {
 												csrf: interaction.csrf,
 												error: "Enter a valid email address." }));
 								}
+								if (isStagingAliasClient(interaction.clientId) && this.stagingAliasEnrollmentEntry) {
+										const aliasMailbox = process.env.HAPI_B5_STAGING_MAILBOX?.trim();
+										if (aliasMailbox) {
+												let normalizedAlias: string | undefined;
+												try { normalizedAlias = normalizeEmail(aliasMailbox); } catch { normalizedAlias = undefined; }
+												if (normalizedAlias && normalizeEmail(email.data) === normalizedAlias) {
+														return send(reply, 400, emailPage({
+																tenantName: interaction.binding?.tenantName,
+																clientId: interaction.clientId,
+																csrf: interaction.csrf,
+																error: "Use the approved HAPI ID email for this Elite+ staging account."
+														}));
+												}
+										}
+								}
 								requireSandboxLease(interaction.clientId, authority.context.applicationId ?? "",
 										authority.context.tenantId, email.data);
 								const started = await this.emailAuthentication!.interactive!.start(authority, email.data,
@@ -2302,8 +2328,19 @@ export class OIDCService {
 						if (!loaded) return reply;
 						const { interaction } = loaded;
 						if (!interaction.email) return reply.redirect("/login/email", 303);
+						let resendAfterSeconds = 60;
+						try {
+								const authority = await this.interactiveEmailAuthority(interaction);
+								if (authority && this.emailAuthentication?.interactive?.resendStatus) {
+										const status = await this.emailAuthentication.interactive.resendStatus(
+												authority, interaction.email.challengeId, interaction.email.mode);
+										resendAfterSeconds = status.resendAfterSeconds;
+								}
+						} catch {
+								resendAfterSeconds = 60;
+						}
 						return send(reply, 200, codePage({ tenantName: interaction.binding?.tenantName, clientId: interaction.clientId,
-								csrf: interaction.csrf, connectApple: connectingApple(interaction) }));
+								csrf: interaction.csrf, connectApple: connectingApple(interaction), resendAfterSeconds }));
 				});
 
 				app.post("/login/email/resend", { bodyLimit: 4096 }, async (request, reply) => {
@@ -2319,7 +2356,7 @@ export class OIDCService {
 								logLogin(request, "universal_login_email_resend", interaction, startedAt, true, "");
 								return send(reply, 200, codePage({ tenantName: interaction.binding?.tenantName, clientId: interaction.clientId,
 										csrf: interaction.csrf, connectApple: connectingApple(interaction),
-										notice: "We sent a new code. Earlier codes no longer work." }));
+										notice: "We sent a new code. Earlier codes no longer work.", resendAfterSeconds: 60 }));
 						} catch (error) {
 								logUniversalLoginDiagnostic(app, { event: "EMAIL_FLOW_FAILED", route: "POST /login/email/resend",
 										clientId: interaction?.clientId,
@@ -2327,11 +2364,20 @@ export class OIDCService {
 										authenticationMethod: "email" });
 								logLogin(request, "universal_login_email_resend", interaction, startedAt, false, error instanceof VerificationError ? error.code : "unavailable");
 								if (interaction && error instanceof VerificationError && error.statusCode < 500) {
+										let resendAfterSeconds = 60;
+										try {
+												const authority = await this.interactiveEmailAuthority(interaction);
+												if (authority && this.emailAuthentication?.interactive?.resendStatus) {
+														resendAfterSeconds = (await this.emailAuthentication.interactive.resendStatus(
+																authority, interaction.email!.challengeId, interaction.email!.mode)).resendAfterSeconds;
+												}
+										} catch {}
 										return send(reply, statusOf(error) === 429 ? 429 : 400, codePage({ tenantName: interaction.binding?.tenantName,
 												clientId: interaction.clientId,
 												csrf: interaction.csrf, connectApple: connectingApple(interaction), error: statusOf(error) === 429
 														? "Please wait before requesting another code."
-														: "A new code can't be sent for this request. Use a different email or start again." }));
+														: "A new code can't be sent for this request. Use a different email or start again.",
+												resendAfterSeconds }));
 								}
 								if (interaction && statusOf(error) === 429) return tooMany(reply, interaction, "code");
 								app.log.error({ event: "UNIVERSAL_LOGIN_EMAIL_UNAVAILABLE" }, "Universal Login email resend failed");
@@ -2490,9 +2536,19 @@ export class OIDCService {
 										failed ? "email_authentication_failed" : statusOf(error) === 429 ? "rate_limited" : "unavailable");
 								if (interaction && statusOf(error) === 429 && !failed) return tooMany(reply, interaction, "code");
 								if (interaction && failed) {
+										let resendAfterSeconds = 60;
+										try {
+												const authority = await this.interactiveEmailAuthority(interaction);
+												if (authority && interaction.email && this.emailAuthentication?.interactive?.resendStatus) {
+														resendAfterSeconds = (await this.emailAuthentication.interactive.resendStatus(
+																authority, interaction.email.challengeId, interaction.email.mode)).resendAfterSeconds;
+												}
+										} catch {}
 										return send(reply, 401, codePage({ tenantName: interaction.binding?.tenantName,
 												clientId: interaction.clientId, csrf: interaction.csrf,
-												connectApple: connectingApple(interaction), error: emailFailed }));
+												connectApple: connectingApple(interaction),
+												error: emailFailed,
+												resendAfterSeconds }));
 								}
 								app.log.error({ event: "UNIVERSAL_LOGIN_EMAIL_UNAVAILABLE" }, "Universal Login email verification failed");
 								return unavailable(reply);

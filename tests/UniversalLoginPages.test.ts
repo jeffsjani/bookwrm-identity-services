@@ -153,6 +153,20 @@ describe("client-aware Universal Login presentation", () => {
 		expect(rendered.html).not.toContain("--brand-primary:");
 		expect(rendered.html.match(/<style /g)).toHaveLength(1);
 	});
+
+	it("renders a visible resend countdown and preserves leading-zero OTP input", () => {
+		const rendered = codePage({ csrf: CSRF, resendAfterSeconds: 2 });
+		const dom = new JSDOM(rendered.html, { url: "https://hapi.example.test/login/email/code", runScripts: "dangerously" });
+		instances.push(dom);
+		const { document } = dom.window;
+		const code = document.querySelector<HTMLInputElement>("#code")!;
+		const resend = document.querySelector<HTMLButtonElement>("#resend-submit")!;
+		const resendStatus = document.querySelector<HTMLParagraphElement>("#resend-status")!;
+		code.value = "012345";
+		expect(code.value).toBe("012345");
+		expect(resend.disabled).toBe(true);
+		expect(resendStatus.textContent).toBe("You can request a new code in 0:02");
+	});
 });
 
 describe("Universal Login OTP page submit-once guard", () => {

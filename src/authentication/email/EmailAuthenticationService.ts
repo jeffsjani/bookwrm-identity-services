@@ -23,6 +23,11 @@ export class EmailAuthenticationService {
 		});
 	}
 
+	async resendStatus(authority: EmailAuthenticationContext, challengeId: string) {
+		await this.assertChallenge(authority, challengeId);
+		return this.verification.resendStatus(authority.context, challengeId);
+	}
+
 	async verify(authority: EmailAuthenticationContext, challengeId: string, code: string) {
 		return this.operation(authority, challengeId, async () => {
 			await this.assertChallenge(authority, challengeId);

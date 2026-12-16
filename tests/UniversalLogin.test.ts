@@ -11,7 +11,7 @@ import { Redis } from "ioredis";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
 import { resolveConfiguredIssuer } from "../src/config/IssuerPolicy.js";
-import { OIDCService, type OIDCClient } from "../src/oidc/OIDCService.js";
+import { OIDCService, stagingAliasPrimaryMailboxApproved, type OIDCClient } from "../src/oidc/OIDCService.js";
 import { AuthorizationInteractionStore, AUTHORIZATION_INTERACTION_TTL_MS } from "../src/oidc/AuthorizationInteractionStore.js";
 import type { AuthenticationProvider, PendingAuthorizationContext } from "../src/authentication/AuthenticationProvider.js";
 import { EmailVerificationService } from "../src/email/EmailVerificationService.js";
@@ -265,6 +265,24 @@ async function submitCode(f: Fixture, interaction: Awaited<ReturnType<typeof beg
 		payload: new URLSearchParams({ csrf: interaction.csrf, code }).toString(),
 		headers: { ...form({}).headers, ...interaction.cookie } });
 }
+
+describe("Elite+ staging primary-mailbox guard", () => {
+	it("allows only the approved HAPI primary mailbox for the staging SSO subject", () => {
+		const entry = {
+			identitySubjectId: "d2fb2397-6f10-403a-924e-52ee0923b47d",
+			oidcSubject: "18750dbe-6bbf-4e82-bc98-3cb1668797f7",
+			path: "/account/staging-verified-alias",
+		};
+		const subject = {
+			status: "ACTIVE",
+			primaryProvider: "HAPI_EMAIL",
+			primaryProviderSubject: "jeff@hapiinc.com",
+		};
+		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", subject as never, entry)).toBe(true);
+		expect(stagingAliasPrimaryMailboxApproved("jeffjani@gmail.com", subject as never, entry)).toBe(false);
+		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", undefined, entry)).toBe(false);
+	});
+});
 
 describe("H8.2C Blue consent integration", () => {
 	it("requires successful auth, approves once, cancels without code, and prevents replay", async () => {

@@ -17,6 +17,9 @@ export interface InteractiveEmailAuthentication {
 	resend(authority: InteractiveEmailAuthority, challengeId: string, mode: InteractiveEmailMode): Promise<{
 		challengeId: string; expiresIn: number; resendAfter: number
 	}>;
+	resendStatus?(authority: InteractiveEmailAuthority, challengeId: string, mode: InteractiveEmailMode): Promise<{
+		resendAfterSeconds: number
+	}>;
 	verify(authority: InteractiveEmailAuthority, challengeId: string, code: string, mode: InteractiveEmailMode): Promise<InteractiveEmailVerification>;
 	consumeResult(authority: InteractiveEmailAuthority, authenticationResult: string): Promise<EmailPrincipal>;
 }

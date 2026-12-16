@@ -62,6 +62,15 @@ export class EmailVerificationService {
 		return { challengeId, expiresIn: this.policy.expirationSeconds, resendAfter: this.policy.resendCooldownSeconds };
 	}
 
+	async resendStatus(context: VerificationContext, challengeId: string): Promise<{ resendAfterSeconds: number }> {
+		const challenge = await this.repository.findById(challengeId);
+		if (!challenge || challenge.tenantId !== context.tenantId || challenge.applicationId !== context.applicationId) {
+			throw new VerificationError("INVALID_CHALLENGE");
+		}
+		const elapsedSeconds = Math.max(0, Math.floor((this.clock() - Date.parse(challenge.lastSentAt)) / 1000));
+		return { resendAfterSeconds: Math.max(0, this.policy.resendCooldownSeconds - elapsedSeconds) };
+	}
+
 	async verify(context: VerificationContext, challengeId: string, code: string, purpose?: VerificationPurpose) {
 		const outcome = await this.withChallenge(context, challengeId, (snapshot, challenge) => {
 			this.assertPilotEmailAllowed(challenge.destinationNormalized, context);

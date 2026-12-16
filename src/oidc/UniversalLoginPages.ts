@@ -172,8 +172,9 @@ export function emailPage(input: { tenantName?: string; clientId?: string; csrf:
 	return render(heading(input.tenantName), brand ? `Welcome to ${brand.brandName}` : heading(input.tenantName), content, undefined, brand);
 }
 
-export function codePage(input: { tenantName?: string; clientId?: string; csrf: string; error?: string; notice?: string; connectApple?: boolean }): RenderedLoginPage {
+export function codePage(input: { tenantName?: string; clientId?: string; csrf: string; error?: string; notice?: string; connectApple?: boolean; resendAfterSeconds?: number }): RenderedLoginPage {
 	const brand = brandForClient(input.clientId);
+	const resendAfterSeconds = input.resendAfterSeconds ?? 0;
 	const consent = input.connectApple
 		? `<label><input type="checkbox" name="connect_apple" value="yes" required> I authorize connecting this Apple sign-in to my existing HAPI account.</label>`
 		: "";
@@ -183,15 +184,15 @@ export function codePage(input: { tenantName?: string; clientId?: string; csrf: 
 <form id="otp-form" method="post" action="/login/email/code" aria-busy="false">${csrfField(input.csrf)}
 <label for="code">Six-digit verification code</label><input class="otp-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required autofocus>${consent}
 <button id="otp-submit" type="submit">Verify and continue</button></form><form id="resend-form" method="post" action="/login/email/resend" aria-busy="false">${csrfField(input.csrf)}<button id="resend-submit" type="submit" class="secondary">Resend code</button></form>
-<p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Change email</a></p>`,
-		script: OTP_SUBMIT_SCRIPT,
+<p id="resend-status" role="status" aria-live="polite"></p><p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Change email</a></p>`,
+		script: otpSubmitScript("Signing in", input.resendAfterSeconds ?? 60),
 	});
 	if (featureFlags.isMagicalLoginUiEnabled()) return renderHapiPage({ title: "Check your inbox | HAPI ID", heading: "Check your inbox", brand, universal: true,
 		body: `${alert(input.error)}${alert(input.notice, "notice")}<p>Enter the code we sent to your email address.</p>
 <form id="otp-form" method="post" action="/login/email/code" aria-busy="false">${csrfField(input.csrf)}
 <label for="code">Verification code</label><input class="otp-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required autofocus>${consent}
 <button id="otp-submit" type="submit">Verify and continue</button></form><form id="resend-form" method="post" action="/login/email/resend" aria-busy="false">${csrfField(input.csrf)}<button id="resend-submit" type="submit" class="secondary">Resend code</button></form>
-<p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Use a different email</a></p>`, script: OTP_SUBMIT_SCRIPT });
+<p id="resend-status" role="status" aria-live="polite"></p><p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Use a different email</a></p>`, script: otpSubmitScript("Signing in", input.resendAfterSeconds ?? 60) });
 	const content = brand
 		? `${alert(input.error)}${alert(input.notice, "notice")}
 <p class="progress">STEP 2 OF 2</p><p>We sent a verification code to the email address you entered.</p>
@@ -202,7 +203,7 @@ ${consent}
 <button id="otp-submit" type="submit">Verify &amp; Continue</button></form>
 <p>Didn't receive it?</p>
 <form id="resend-form" method="post" action="/login/email/resend" aria-busy="false">${csrfField(input.csrf)}<button id="resend-submit" type="submit" class="secondary">Resend code</button></form>
-<p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Use a different email</a></p>`
+<p id="resend-status" role="status" aria-live="polite"></p><p id="otp-status" role="status" aria-live="polite"></p><p><a href="/login/email">Use a different email</a></p>`
 		: `${alert(input.error)}${alert(input.notice, "notice")}
 <p>We sent a verification code to the email address you entered. Enter it below.</p>
 <form id="otp-form" method="post" action="/login/email/code" aria-busy="false">${csrfField(input.csrf)}
@@ -211,10 +212,10 @@ ${consent}
 ${consent}
 <button id="otp-submit" type="submit">Continue</button></form>
 <form id="resend-form" method="post" action="/login/email/resend" aria-busy="false">${csrfField(input.csrf)}<button id="resend-submit" type="submit" class="secondary">Send a new code</button></form>
-<p id="otp-status" role="status" aria-live="polite"></p>
+<p id="resend-status" role="status" aria-live="polite"></p><p id="otp-status" role="status" aria-live="polite"></p>
 <p><a href="/login/email">Use a different email</a></p>`;
 	return render(brand ? "Check your inbox" : heading(input.tenantName), brand ? "Check your inbox" : heading(input.tenantName),
-		content, OTP_SUBMIT_SCRIPT, brand);
+		content, otpSubmitScript("Signing in", resendAfterSeconds), brand);
 }
 
 export function consentPage(input: { tenantName?: string; clientId?: string; brandName?: string; csrf: string; email?: string; name?: string; error?: string }): RenderedLoginPage {

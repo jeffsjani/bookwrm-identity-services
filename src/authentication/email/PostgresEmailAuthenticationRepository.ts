@@ -82,7 +82,7 @@ export class PostgresEmailAuthenticationRepository implements EmailAuthenticatio
 				await this.writeAudit(client, authority, "EMAIL_AUTHENTICATION_FAILED", verificationId,
 					subject ? "IDENTITY_NOT_ELIGIBLE" : "NO_ELIGIBLE_IDENTITY");
 				await client.query("COMMIT");
-				throw new EmailAuthenticationError();
+				throw new EmailAuthenticationError(subject ? "IDENTITY_NOT_ELIGIBLE" : "NO_ELIGIBLE_IDENTITY", 401);
 			}
 			const token = randomBytes(32).toString("base64url");
 			await client.query(`INSERT INTO email_authentication_results

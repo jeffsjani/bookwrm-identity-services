@@ -112,6 +112,16 @@ describe("H2 challenge lifecycle", () => {
 		await expect(service.verify(context, challengeId, provider.messages[0].code)).rejects.toThrow("INVALID_CODE");
 		await expect(service.verify(context, challengeId, provider.messages[1].code)).resolves.toMatchObject({ verified: true });
 	});
+	it("reports the server-derived resend countdown without bypassing cooldown", async () => {
+		const { service, advance } = fixture();
+		const { challengeId } = await service.start(context, "countdown@example.com", "AUTHENTICATION");
+		await expect(service.resendStatus(context, challengeId)).resolves.toMatchObject({ resendAfterSeconds: 60 });
+		advance(31);
+		await expect(service.resendStatus(context, challengeId)).resolves.toMatchObject({ resendAfterSeconds: 29 });
+		await expect(service.resend(context, challengeId)).rejects.toThrow("RATE_LIMITED");
+		advance(29);
+		await expect(service.resendStatus(context, challengeId)).resolves.toMatchObject({ resendAfterSeconds: 0 });
+	});
 	it("enforces sends per challenge without resetting verification attempts", async () => {
 		const { service, repository, advance } = fixture({ maxSendsPerChallenge: 2 });
 		const { challengeId } = await service.start(context, "a@example.com", "REGISTRATION");
