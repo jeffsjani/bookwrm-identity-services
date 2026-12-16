@@ -25,6 +25,7 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 						SCHEMA_INSTALL_VERSION,
 						CURRENT_SCHEMA_DESCRIPTION
 				} = await import("../src/identity/infrastructure/PostgresInfrastructure.js"));
+				await ensureIdentitySchema();
 		});
 
 		afterAll(async () => {
@@ -93,6 +94,12 @@ describe.skipIf(!databaseUrl)("Schema versioning (integration)", () => {
 
 		it("reports the newest schema when migration timestamps are identical", async () => {
 				const pool = getPostgresPool();
+				await pool.query(
+					`INSERT INTO schema_migrations (version, description, applied_at)
+					 VALUES ($1, $2, $3)
+					 ON CONFLICT (version) DO NOTHING`,
+					[SCHEMA_INSTALL_VERSION, "Identity schema install", new Date()]
+				);
 				await pool.query("UPDATE schema_migrations SET applied_at = '2026-01-01' WHERE version IN ('1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0')");
 				expect((await getSchemaVersionInfo()).schemaVersion).toBe(SCHEMA_INSTALL_VERSION);
 		});
