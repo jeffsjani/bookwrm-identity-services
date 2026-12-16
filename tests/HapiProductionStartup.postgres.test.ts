@@ -109,12 +109,12 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 								await exited;
 						}
 				}));
-				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link()`);
+				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link() CASCADE`);
 		});
 
 		afterAll(async () => {
 				for (const schema of schemas) await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link()`);
+				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link() CASCADE`);
 				for (const role of roles) await admin.query(`DROP ROLE ${role}`);
 				await admin.end();
 		});
@@ -123,7 +123,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 				const { url, pool } = await newSchema();
 				try {
 						const owner = `owner_${randomUUID().replaceAll("-", "")}`;
-						const runtime = `runtime_${randomUUID().replaceAll("-", "")}`;
+						const runtime = `hapi_runtime`;
 						const password = randomUUID();
 						for (const role of [owner, runtime]) {
 								await admin.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
@@ -152,7 +152,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 								}
 						} finally { await restricted.end(); }
 						runtimeDb.searchParams.set("options", `-c search_path=${schema} -c default_transaction_read_only=on`);
-						const server = start(runtimeDb.toString());
+						const server = start(runtimeDb.toString(), { HAPI_REQUIRE_RESTRICTED_DATABASE_ROLE: "true" });
 						const base = await server.waitForListening();
 						expect((await fetch(`${base}/health/live`)).status).toBe(200);
 						const ready = await fetch(`${base}/health/ready`);
@@ -201,7 +201,7 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						await assertLegacyDataUntouched();
 						server.child.kill("SIGTERM");
 						expect(await server.exited).toBe(0);
-						const restarted = start(runtimeDb.toString());
+						const restarted = start(runtimeDb.toString(), { HAPI_REQUIRE_RESTRICTED_DATABASE_ROLE: "true" });
 						const restartedBase = await restarted.waitForListening();
 						const restartedReady = await fetch(`${restartedBase}/health/ready`);
 						expect(restartedReady.status).toBe(200);
@@ -220,6 +220,40 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						}
 				} finally {
 						await pool.end();
+				}
+		}, 35_000);
+
+		it("rejects superuser and migrator database roles when the production runtime guard is enabled", async () => {
+				const superuserFixture = await newSchema();
+				try {
+						await migrate(superuserFixture.url);
+						const superuser = start(superuserFixture.url, { HAPI_REQUIRE_RESTRICTED_DATABASE_ROLE: "true" });
+						expect(await superuser.exited).not.toBe(0);
+						expect(superuser.output()).toContain("HAPI production runtime role restriction failed");
+						expect(superuser.output()).not.toContain("Server listening");
+				} finally {
+						await superuserFixture.pool.end();
+				}
+
+				await admin.query(`DROP FUNCTION IF EXISTS public.mirror_bookwrm_account_link() CASCADE`);
+				const migratorFixture = await newSchema();
+				try {
+						const owner = `owner_${randomUUID().replaceAll("-", "")}`;
+						const password = randomUUID();
+						await admin.query(`CREATE ROLE ${owner} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+						roles.push(owner);
+						const schema = schemas.at(-1)!;
+						await admin.query(`ALTER SCHEMA ${schema} OWNER TO ${owner}`);
+						const ownerUrl = new URL(migratorFixture.url);
+						ownerUrl.username = owner;
+						ownerUrl.password = password;
+						await migrate(ownerUrl.toString());
+						const migrator = start(ownerUrl.toString(), { HAPI_REQUIRE_RESTRICTED_DATABASE_ROLE: "true" });
+						expect(await migrator.exited).not.toBe(0);
+						expect(migrator.output()).toContain("HAPI production runtime role restriction failed");
+						expect(migrator.output()).not.toContain("Server listening");
+				} finally {
+						await migratorFixture.pool.end();
 				}
 		}, 35_000);
 

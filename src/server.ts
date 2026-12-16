@@ -19,7 +19,7 @@ import { registerAccountAuthenticationMethodRoutes } from "./routes/accountAuthe
 import { registerMemberPortal } from "./routes/memberPortal.js";
 import { registerAuthenticatorStatusRoutes } from "./routes/authenticatorStatus.js";
 import { getPostgresPool } from "./identity/infrastructure/PostgresInfrastructure.js";
-import { verifyDatabaseSchema } from "./identity/DatabaseSchema.js";
+import { verifyDatabaseSchema, verifyProductionDatabaseRuntimeRole } from "./identity/DatabaseSchema.js";
 import { oidcService } from "./oidc/oidcServiceInstance.js";
 import { metricsContentType, renderMetrics } from "./oidc/infrastructure/OIDCMetrics.js";
 import { closeRedisClient } from "./oidc/infrastructure/RedisInfrastructure.js";
@@ -59,6 +59,10 @@ if (isHapiProductionIssuer && configuration.getIdentityRegistryDriver() !== "pos
 
 if (configuration.getIdentityRegistryDriver() === "postgres") {
 		await verifyDatabaseSchema();
+		if (isHapiProductionIssuer &&
+				configuration.getBoolean("HAPI_REQUIRE_RESTRICTED_DATABASE_ROLE", false)) {
+			await verifyProductionDatabaseRuntimeRole();
+		}
 }
 
 // Security

@@ -59,6 +59,34 @@ export async function verifyDatabaseSchema(client: PostgresClient = getPostgresP
 	if (problems.length) throw schemaError(problems.join(", "));
 }
 
+export async function verifyProductionDatabaseRuntimeRole(client: PostgresClient = getPostgresPool()): Promise<void> {
+	const result = await client.query<{
+		rolname: string;
+		rolsuper: boolean;
+		migratorMember: boolean;
+		publicCreate: boolean;
+	}>(
+		`SELECT current_user AS rolname,
+		        r.rolsuper,
+		        EXISTS (
+		                SELECT 1
+		                  FROM pg_roles m
+		                 WHERE m.rolname = 'hapi_migrator'
+		                   AND pg_has_role(r.oid, m.oid, 'MEMBER')
+		        ) AS migratorMember,
+		        has_schema_privilege(current_user, 'public', 'CREATE') AS publicCreate
+		   FROM pg_roles r
+		  WHERE r.rolname = current_user`
+	);
+	const role = result.rows[0];
+	if (!role || role.rolname !== "hapi_runtime" || role.rolsuper ||
+			role.migratorMember || role.publicCreate) {
+		throw new Error(
+			"HAPI production runtime role restriction failed: expected non-superuser hapi_runtime without hapi_migrator membership or public CREATE"
+		);
+	}
+}
+
 function schemaError(details: string): Error {
 	return new Error(`HAPI database schema is missing or incompatible (${details}); run npm run migrate with the schema-owner role.`);
 }
