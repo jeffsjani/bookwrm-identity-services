@@ -34,6 +34,16 @@ export type AuthorizationInteraction = {
 	createdAt: number;
 	expiresAt: number;
 	email?: { challengeId: string; mode: InteractiveEmailMode };
+	blueConsent?: {
+		id: string;
+		sub: string;
+		email?: string;
+		emailVerified?: boolean;
+		name?: string;
+		authenticationMethod?: "HAPI_EMAIL" | "PRIVATEID_FACE" | "APPLE" | "GOOGLE" | "PASSKEY";
+		authenticatedAt?: string;
+		assurance?: "email_otp" | "face" | "federated";
+	};
 	// V2-D: a SERVER-verified federated identity awaiting explicit account resolution (create new
 	// vs. sign in differently). Written only by the provider-callback handler after full JWKS,
 	// issuer, audience, nonce and expiry verification -- never from any browser-supplied value.

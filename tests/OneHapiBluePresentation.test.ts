@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
 import { featureFlags } from "../src/config/FeatureFlagService.js";
-import { renderOneHapiBlueAuthPage } from "../src/presentation/OneHapiBluePresentation.js";
-import { chooserPage } from "../src/oidc/UniversalLoginPages.js";
+import { renderOneHapiBlueAccountPage, renderOneHapiBlueAuthPage } from "../src/presentation/OneHapiBluePresentation.js";
+import { chooserPage, consentPage } from "../src/oidc/UniversalLoginPages.js";
 
 describe("One HAPI Blue Wellness presentation", () => {
 	it("is default-off", () => {
@@ -26,7 +26,7 @@ describe("One HAPI Blue Wellness presentation", () => {
 		expect(rendered.html).toContain("--hapi-primary:#006FC4");
 		expect(rendered.html).toContain("--hapi-navy:#071E49");
 		expect(rendered.html).toContain("--hapi-dark-primary:#54CBFF");
-		expect(rendered.html).toContain("Continue to Elite+");
+		expect(rendered.html).toContain("Sign in to Elite+");
 		expect(rendered.html).not.toContain("#176b4d");
 		expect(rendered.contentSecurityPolicy).toContain("default-src 'none'");
 		expect(rendered.contentSecurityPolicy).toContain("frame-ancestors 'none'");
@@ -36,7 +36,7 @@ describe("One HAPI Blue Wellness presentation", () => {
 		const rendered = renderOneHapiBlueAuthPage({
 			title: "Synthetic",
 			heading: "Welcome",
-			context: "Elite+",
+			context: "<script>Elite+</script>",
 			body: "<p>Synthetic content</p>",
 			brandName: "<script>Elite+</script>",
 		});
@@ -57,6 +57,46 @@ describe("One HAPI Blue Wellness presentation", () => {
 		});
 		expect(page.html).toContain("Welcome to HAPI ID");
 		expect(page.html).toContain("--hapi-primary:#006FC4");
+		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
+		configuration.reload();
+	});
+
+	it("renders the initial My HAPI account center only with existing capabilities", () => {
+		const rendered = renderOneHapiBlueAccountPage({
+			name: "Maya Chen",
+			email: "maya.chen@example.invalid",
+			methods: [{ name: "Email", status: "Verified" }, { name: "Passkey", status: "Active" }],
+			connectedApplicationsEnabled: true,
+			securityCenterEnabled: true,
+			activeSessionCount: 2,
+			csrf: "synthetic-csrf",
+			appearance: "dark",
+		});
+		expect(rendered.html).toContain("Maya Chen");
+		expect(rendered.html).toContain("maya.chen@example.invalid");
+		expect(rendered.html).toContain("Sign out of HAPI ID");
+		expect(rendered.html).toContain('data-hapi-appearance="dark"');
+		expect(rendered.html).not.toContain("HAPI Commerce memberships");
+		expect(rendered.contentSecurityPolicy).toContain("form-action 'self'");
+	});
+
+	it("renders consent only for trusted application context and disclosed fields", () => {
+		const previous = process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = "true";
+		configuration.reload();
+		const page = consentPage({
+			clientId: "eliteplus-sso-sandbox",
+			brandName: "Elite+",
+			csrf: "synthetic-csrf",
+			name: "Maya Chen",
+			email: "maya.chen@example.invalid",
+		});
+		expect(page.html).toContain("Connect to Elite+");
+		expect(page.html).toContain("maya.chen@example.invalid");
+		expect(page.html).toContain("unique account identifier");
+		expect(page.html).not.toContain("OIDC");
+		expect(page.html).not.toContain("284167");
 		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
 		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
 		configuration.reload();

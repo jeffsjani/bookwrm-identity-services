@@ -70,7 +70,7 @@ import {
 		type AuthorizationInteraction,
 		type AuthorizationInteractionBinding
 } from "./AuthorizationInteractionStore.js";
-import { chooserPage, codePage, emailPage, federatedAccountChoicePage, messagePage, passkeyManagePage, passkeyNameInUsePage, passkeyOfferPage, passkeyRevokeConfirmationPage, type RenderedLoginPage } from "./UniversalLoginPages.js";
+import { chooserPage, codePage, consentPage, emailPage, federatedAccountChoicePage, messagePage, passkeyManagePage, passkeyNameInUsePage, passkeyOfferPage, passkeyRevokeConfirmationPage, type RenderedLoginPage } from "./UniversalLoginPages.js";
 import { elitePlusOwnershipPilotPage } from "./ElitePlusOwnershipPilotPage.js";
 import type { InteractiveEmailAuthority, InteractiveEmailMode } from "../authentication/InteractiveEmailAuthentication.js";
 import { bucketRemainingTtl, diagnosticCorrelationId, logUniversalLoginDiagnostic } from "./UniversalLoginDiagnostics.js";
@@ -1747,6 +1747,66 @@ export class OIDCService {
 						.redirect("/login/passkey", 303);
 				const browserProof = (request: FastifyRequest) => request.headers.cookie?.split(";").map(value => value.trim())
 						.find(value => value.startsWith(`${PASSKEY_ENROLLMENT_COOKIE}=`))?.slice(PASSKEY_ENROLLMENT_COOKIE.length + 1);
+				app.get("/login/consent", async (request, reply) => {
+						const loaded = await load(request, reply, false, "GET /login/consent");
+						if (!loaded) return reply;
+						if (!featureFlags.isOneHapiBlueUiEnabled() || !loaded.interaction.blueConsent) {
+								return expired(reply);
+						}
+						const consent = loaded.interaction.blueConsent;
+						const brandName = loaded.interaction.clientId.startsWith("eliteplus")
+								? "Elite+" : loaded.interaction.binding?.tenantName || "HAPI";
+						return send(reply, 200, consentPage({
+								tenantName: loaded.interaction.binding?.tenantName,
+								clientId: loaded.interaction.clientId,
+								brandName,
+								csrf: loaded.interaction.csrf,
+								email: consent.email,
+								name: consent.name,
+						}));
+				});
+				app.post("/login/consent", { bodyLimit: 4096 }, async (request, reply) => {
+						const loaded = await load(request, reply, true, "POST /login/consent");
+						if (!loaded) return reply;
+						if (!featureFlags.isOneHapiBlueUiEnabled() || !loaded.interaction.blueConsent) {
+								return expired(reply);
+						}
+						const consent = loaded.interaction.blueConsent;
+						const consumed = await this.interactions.consume(loaded.handle);
+						if (!consumed || !consumed.blueConsent) return expired(reply);
+						const principal: AuthenticatedUser = {
+								id: consent.id,
+								sub: consent.sub,
+								...(consent.email !== undefined ? { email: consent.email } : {}),
+								...(consent.emailVerified !== undefined ? { emailVerified: consent.emailVerified } : {}),
+								...(consent.name !== undefined ? { name: consent.name } : {}),
+								...(consent.authenticationMethod !== undefined ? { authenticationMethod: consent.authenticationMethod } : {}),
+								...(consent.authenticatedAt !== undefined ? { authenticatedAt: consent.authenticatedAt } : {}),
+								...(consent.assurance !== undefined ? { assurance: consent.assurance } : {}),
+						};
+						const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
+						const cookies = [this.interactionCookie(null)];
+						const sessionCookie = await this.maybeEstablishSession(request, principal, consumed.clientId);
+						if (sessionCookie) cookies.push(...sessionCookie);
+						await this.requireSandboxSubject(consumed.clientId, principal.sub, principal.authenticationMethod);
+						requireSandboxLeaseBinding(consumed.clientId, consumed.authorization.sandboxLease);
+						reply.header("Set-Cookie", cookies);
+						reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+						return reply.redirect(redirect, 303);
+				});
+				app.post("/login/consent/cancel", { bodyLimit: 4096 }, async (request, reply) => {
+						const loaded = await load(request, reply, true, "POST /login/consent/cancel");
+						if (!loaded) return reply;
+						await this.interactions.consume(loaded.handle);
+						const target = new URL(loaded.interaction.authorization.redirectUri);
+						target.searchParams.set("error", "access_denied");
+						if (loaded.interaction.authorization.state) {
+								target.searchParams.set("state", loaded.interaction.authorization.state);
+						}
+						reply.header("Set-Cookie", this.interactionCookie(null));
+						reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+						return reply.redirect(target.toString(), 303);
+				});
 				const freshManagementDeadline = (principal: AuthenticatedUser): number => {
 						if (principal.authenticationMethod !== "HAPI_EMAIL" && principal.authenticationMethod !== "PASSKEY") return 0;
 						const authenticatedAt = Date.parse(principal.authenticatedAt ?? "");
@@ -1826,6 +1886,25 @@ export class OIDCService {
 										return reply.header("Set-Cookie", `${PASSKEY_ENROLLMENT_COOKIE}=${offered.browserProof}; Path=/; Max-Age=${AUTHORIZATION_INTERACTION_TTL_MS / 1000}; HttpOnly; Secure; SameSite=Lax`)
 												.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
 												.send({ redirect: "/login/passkey/manage" });
+								}
+								if (featureFlags.isOneHapiBlueUiEnabled()) {
+										const saved = await this.interactions.save(loaded.handle, {
+												...loaded.interaction,
+												blueConsent: {
+														id: principal.id,
+														sub: principal.sub,
+														...(principal.email !== undefined ? { email: principal.email } : {}),
+														...(principal.emailVerified !== undefined ? { emailVerified: principal.emailVerified } : {}),
+														...(principal.name !== undefined ? { name: principal.name } : {}),
+														authenticationMethod: "PASSKEY",
+														authenticatedAt: principal.authenticatedAt,
+														assurance: principal.assurance,
+												},
+										});
+										if (!saved) return reply.code(400).send({ error: "invalid_challenge" });
+										return reply.header("Set-Cookie", this.interactionCookie(loaded.handle))
+												.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+												.send({ redirect: "/login/consent" });
 								}
 								if (!await this.interactions.consumeExpected(loaded.handle, loaded.interaction)) {
 										return reply.code(400).send({ error: "invalid_challenge" });
@@ -2323,6 +2402,28 @@ export class OIDCService {
 										if (!offered) return expired(reply);
 										if (!await connectVerifiedApple(principal, interaction)) return linkConflict();
 										return showPasskeyOffer(reply, offered.browserProof);
+								}
+								if (featureFlags.isOneHapiBlueUiEnabled() && !pilot && interaction.clientId !== SANDBOX_CLIENT_ID) {
+										const principal = verification.mode === "REGISTRATION" ? verification.principal
+												: await interactive.consumeResult(authority, verification.authenticationResult);
+										if (!await connectVerifiedApple(principal, interaction)) return linkConflict();
+										const saved = await this.interactions.save(loaded.handle, {
+												...interaction,
+												blueConsent: {
+														id: principal.id,
+														sub: principal.sub,
+														...(principal.email !== undefined ? { email: principal.email } : {}),
+														...(principal.emailVerified !== undefined ? { emailVerified: principal.emailVerified } : {}),
+														...(principal.name !== undefined ? { name: principal.name } : {}),
+														...(principal.authenticationMethod !== undefined ? { authenticationMethod: principal.authenticationMethod } : {}),
+														...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
+														...(principal.assurance !== undefined ? { assurance: principal.assurance } : {}),
+												},
+										});
+										if (!saved) return expired(reply);
+										reply.header("Set-Cookie", [this.interactionCookie(loaded.handle)]);
+										reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+										return reply.redirect("/login/consent", 303);
 								}
 								// Single-use: only the request that wins the interaction may turn the H4 result into an authorization code.
 								const consumed = await this.interactions.consume(loaded.handle);

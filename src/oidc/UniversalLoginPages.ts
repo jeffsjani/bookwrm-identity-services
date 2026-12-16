@@ -206,6 +206,25 @@ ${consent}
 		content, OTP_SUBMIT_SCRIPT, brand);
 }
 
+export function consentPage(input: { tenantName?: string; clientId?: string; brandName?: string; csrf: string; email?: string; name?: string; error?: string }): RenderedLoginPage {
+	const brandName = input.brandName || "HAPI";
+	const identity = input.name?.trim()
+		? `<strong>${escapeHtml(input.name)}</strong><br>`
+		: "";
+	const email = input.email ? `<span>${escapeHtml(input.email)} · Verified</span>` : "<span>Verified HAPI identity</span>";
+	return renderHapiPage({
+		title: `Connect to ${brandName} | HAPI ID`,
+		heading: `Connect to ${brandName}`,
+		brand: brandForClient(input.clientId),
+		oneHapiBlue: featureFlags.isOneHapiBlueUiEnabled(),
+		body: `${alert(input.error)}<p>Use your HAPI ID to securely access ${escapeHtml(brandName)}.</p>
+<div class="one-hapi-consent-copy">${identity}${email}<span>HAPI may share your verified email and a unique account identifier.</span></div>
+<form method="post" action="/login/consent">${csrfField(input.csrf)}<button type="submit">Connect and continue</button></form>
+<form method="post" action="/login/consent/cancel">${csrfField(input.csrf)}<button type="submit" class="secondary">Cancel</button></form>
+<p>Only information listed above is shared.</p>`,
+	});
+}
+
 export function messagePage(input: { tenantName?: string; title: string; message: string }): RenderedLoginPage {
 	return render(input.title, input.title, `<p>${escapeHtml(input.message)}</p>`);
 }

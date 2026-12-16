@@ -15,6 +15,7 @@ import { HAPI_CSRF_COOKIE, HAPI_SESSION_COOKIE, HapiSessionError, HapiSessionSer
 import type { IdentitySubject } from "../models/IdentitySubject.js";
 import type { IdentityAuthenticationMethod, IdentityLinkAuditEntry } from "../models/ExternalIdentity.js";
 import { escapeHtml } from "../presentation/HapiPagePresentation.js";
+import { renderOneHapiBlueAccountPage } from "../presentation/OneHapiBluePresentation.js";
 import { HAPI_DESIGN_TOKENS, HAPI_ICONS as icons } from "../presentation/HapiDesignSystem.js";
 
 type PortalDependencies = {
@@ -197,6 +198,37 @@ export async function registerMemberPortal(app: FastifyInstance, dependencies: P
 				const connectedApplications = featureFlags.isConnectedApplicationsEnabled()
 						? '<a class="primary" href="/account/connected-apps">View connected applications</a>'
 						: "";
+				if (featureFlags.isOneHapiBlueUiEnabled()) {
+						const activeSessions = await dependencies.sessions().listActiveSessions(subject.id);
+						const csrf = request.headers.cookie?.split(";").map(value => value.trim())
+								.find(value => value.startsWith(`${HAPI_CSRF_COOKIE}=`))?.slice(HAPI_CSRF_COOKIE.length + 1) ?? "";
+						const blueMethods: Array<{ name: string; status: string }> = [];
+						if (connected("HAPI_EMAIL")) blueMethods.push({ name: "Email", status: "Verified" });
+						if (featureFlags.isPasskeyAuthenticationEnabled() && (passkeys ?? 0) > 0) {
+								blueMethods.push({ name: "Passkey", status: "Active" });
+						}
+						if (featureFlags.isGoogleFederationEnabled() && connected("GOOGLE")) {
+								blueMethods.push({ name: "Google", status: "Connected" });
+						}
+						if (featureFlags.isAppleFederationEnabled() && connected("APPLE")) {
+								blueMethods.push({ name: "Apple", status: "Connected" });
+						}
+						const accountPage = renderOneHapiBlueAccountPage({
+								name,
+								email,
+								methods: blueMethods,
+								connectedApplicationsEnabled: featureFlags.isConnectedApplicationsEnabled(),
+								securityCenterEnabled: featureFlags.isSecurityCenterEnabled(),
+								activeSessionCount: activeSessions.length,
+								csrf,
+								appearance: typeof (request.query as { appearance?: unknown }).appearance === "string"
+										&& ["light", "dark", "system"].includes((request.query as { appearance: string }).appearance)
+										? (request.query as { appearance: "light" | "dark" | "system" }).appearance : "system",
+						});
+						return reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer")
+								.header("X-Frame-Options", "DENY").header("Content-Security-Policy", accountPage.contentSecurityPolicy)
+								.type("text/html; charset=utf-8").send(accountPage.html);
+				}
 				const nonce = randomBytes(16).toString("base64");
 				const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>My HAPI ID</title><style nonce="${nonce}">${style}</style></head>
 <body><header><div class="top"><a class="brand" href="/account">HAPI ID</a><span class="tag">Member account</span></div></header>
@@ -205,6 +237,28 @@ export async function registerMemberPortal(app: FastifyInstance, dependencies: P
 <div class="side"><section aria-labelledby="details"><div class="section-head"><div><span class="eyebrow">Account details</span><h2 id="details">Profile</h2></div></div><div class="detail" id="profile"><h3>Display name</h3><p>${name ? escapeHtml(name) : "No display name available."}</p></div></section><section aria-labelledby="apps"><div class="section-head"><div><span class="eyebrow">Connections</span><h2 id="apps">Connected applications</h2></div></div><div class="ecosystem"><h3>Your HAPI ecosystem</h3><p>${connectedApplications ? "Review completed application links for your HAPI ID." : "Application connections are not available to view yet."}</p>${connectedApplications}</div></section></div></div></main><footer>Secured by HAPI ID</footer></body></html>`;
 				return reply.header("Content-Security-Policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
 						.type("text/html; charset=utf-8").send(html);
+		});
+
+		app.post("/account/logout", { bodyLimit: 4096 }, async (request, reply) => {
+				if (!featureFlags.isOneHapiBlueUiEnabled()) {
+						return reply.code(404).send({ error: "not_found" });
+				}
+				const context = await authenticate(request, reply);
+				if (!context) return reply;
+				const token = request.headers.cookie?.split(";").map(value => value.trim())
+						.find(value => value.startsWith(`${HAPI_SESSION_COOKIE}=`))?.slice(HAPI_SESSION_COOKIE.length + 1);
+				if (!token) return reply.code(401).send({ error: "authentication_required" });
+				const csrf = typeof (request.body as { csrf?: unknown } | undefined)?.csrf === "string"
+						? (request.body as { csrf: string }).csrf : "";
+				try {
+						dependencies.sessions().verifyCsrfToken(context.session, csrf);
+				} catch {
+						return reply.code(403).send({ error: "csrf_token_invalid" });
+				}
+				const logout = await dependencies.sessions().logout(token);
+				reply.header("Set-Cookie", logout.setCookie);
+				reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+				return reply.redirect("/login", 303);
 		});
 
 		const connectedApplicationsEnabled = () => featureFlags.isConnectedApplicationsEnabled();
