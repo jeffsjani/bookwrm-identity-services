@@ -12,7 +12,10 @@ SELECT current_user = 'postgres'
    AND (SELECT max(version) FROM public.schema_migrations) = '1.5.0'
    AND (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public') = 'hapi_migrator'
    AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hapi_migrator' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole)
-   AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hapi_runtime' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole) AS target_ok
+   AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hapi_runtime' AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole)
+   AND EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link'
+                AND p.prosecdef AND pg_get_userbyid(p.proowner) = 'hapi_migrator') AS target_ok
 \gset
 
 \if :target_ok
@@ -63,6 +66,7 @@ GRANT INSERT ON TABLE
   public.email_authentication_results,
   public.registration_evidence,
   public.identity_registration_audit,
+  public.identity_link_audit,
   public.identity_claim_provenance,
   public.identity_account_links,
   public.authenticator_login_transactions,
@@ -92,4 +96,8 @@ SELECT (SELECT has_schema_privilege('hapi_runtime', 'public', 'CREATE')) AS runt
            AND privilege_type = 'UPDATE' AND table_name = 'oidc_clients') AS oidc_client_update_grants,
        (SELECT count(*) FROM information_schema.role_table_grants
          WHERE grantee = 'hapi_runtime' AND table_schema = 'public'
-           AND is_grantable = 'YES') AS grant_options;
+           AND is_grantable = 'YES') AS grant_options,
+       (SELECT p.prosecdef FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link') AS b3_trigger_security_definer,
+       (SELECT pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public' AND p.proname = 'mirror_bookwrm_account_link') AS b3_trigger_owner,

@@ -214,7 +214,12 @@ ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS exch
 ALTER TABLE application_ownership_exchange_intents ADD COLUMN IF NOT EXISTS proof_expires_at TIMESTAMPTZ;
 
 -- Legacy writes retain their original API and atomically satisfy the new uniqueness rules.
-CREATE OR REPLACE FUNCTION mirror_bookwrm_account_link() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION mirror_bookwrm_account_link()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
 DECLARE app_id UUID;
 BEGIN
 	SELECT id INTO STRICT app_id FROM applications WHERE application_key='BOOKWRM';

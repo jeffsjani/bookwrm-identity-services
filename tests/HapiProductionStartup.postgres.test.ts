@@ -137,6 +137,8 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 						};
 						await migrate(roleUrl(owner).toString());
 						await migrate(roleUrl(owner).toString());
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
+								SET search_path = pg_catalog, ${schema}`);
 						await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime};
 								GRANT SELECT ON ALL TABLES IN SCHEMA ${schema} TO ${runtime}`);
 						const runtimeDb = roleUrl(runtime);
@@ -171,6 +173,13 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 										method: "POST", headers: { "content-type": "application/json" }, body: "{}"
 								})).status).toBe(404);
 						}
+						const tenantId = randomUUID();
+						await pool.query(`INSERT INTO tenants (id,name,slug,status,created_at,updated_at)
+								VALUES ($1,'Issue25 Synthetic','issue25-synthetic','active',now(),now()) ON CONFLICT (id) DO NOTHING`, [tenantId]);
+						await pool.query(`INSERT INTO applications
+								(id,tenant_id,name,slug,status,created_at,updated_at,application_key)
+								VALUES ($1,$2,'Issue25 Synthetic','issue25-synthetic','active',now(),now(),'BOOKWRM')
+								ON CONFLICT (application_key) DO NOTHING`, [randomUUID(), tenantId]);
 						const subjectId = randomUUID();
 						const linkId = randomUUID();
 						await pool.query(`INSERT INTO identity_subjects
@@ -206,6 +215,108 @@ describe.skipIf(!databaseUrl)("HAPI production startup safety", () => {
 								expect((await fetch(`${rollbackBase}/health/ready`)).status).toBe(200);
 								await assertLegacyDataUntouched();
 								expect((await pool.query("SELECT client_id FROM oidc_clients")).rows).toHaveLength(0);
+						}
+				} finally {
+						await pool.end();
+				}
+		}, 35_000);
+
+		it("reproduces and repairs the restricted B3 legacy-link trigger write", async () => {
+				const { url, pool } = await newSchema();
+				try {
+						const owner = `owner_${randomUUID().replaceAll("-", "")}`;
+						const runtime = `runtime_${randomUUID().replaceAll("-", "")}`;
+						const password = randomUUID();
+						for (const role of [owner, runtime]) {
+								await admin.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+								roles.push(role);
+						}
+						const schema = schemas.at(-1)!;
+						await admin.query(`ALTER SCHEMA ${schema} OWNER TO ${owner}`);
+						const roleUrl = (role: string) => {
+								const u = new URL(url);
+								u.username = role;
+								u.password = password;
+								return u.toString();
+						};
+						await migrate(roleUrl(owner));
+						await migrate(roleUrl(owner));
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
+								SET search_path = pg_catalog, ${schema}`);
+						await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime};
+								GRANT SELECT ON TABLE ${schema}.applications, ${schema}.tenants, ${schema}.application_account_links TO ${runtime};
+								GRANT INSERT ON TABLE ${schema}.identity_account_links, ${schema}.identity_link_audit TO ${runtime}`);
+
+						const existingApplication = await pool.query<{ id: string }>("SELECT id FROM applications WHERE application_key='BOOKWRM' LIMIT 1");
+						let applicationId = existingApplication.rows[0]?.id;
+						if (!applicationId) {
+								const tenantId = randomUUID();
+								applicationId = randomUUID();
+								await pool.query(`INSERT INTO tenants (id,name,slug,status,created_at,updated_at)
+									VALUES ($1,'Issue25 Synthetic','issue25-synthetic','active',now(),now()) ON CONFLICT (id) DO NOTHING`, [tenantId]);
+								await pool.query(`INSERT INTO applications
+									(id,tenant_id,name,slug,status,created_at,updated_at,application_key)
+									VALUES ($1,$2,'Issue25 Synthetic','issue25-synthetic','active',now(),now(),'BOOKWRM')
+									ON CONFLICT (application_key) DO NOTHING`, [applicationId, tenantId]);
+								applicationId = (await pool.query<{ id: string }>("SELECT id FROM applications WHERE application_key='BOOKWRM' LIMIT 1")).rows[0].id;
+						}
+						const subjectId = randomUUID();
+						await pool.query(`INSERT INTO identity_subjects
+								(id,oidc_subject,primary_provider,primary_provider_subject,status,created_at,updated_at)
+								VALUES ($1,$2,'SYNTHETIC',$3,'ACTIVE',now(),now()) ON CONFLICT (id) DO NOTHING`,
+								[subjectId, randomUUID(), randomUUID()]);
+
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY INVOKER`);
+						const runtimeDb = roleUrl(runtime);
+						const restricted = new pg.Pool({ connectionString: runtimeDb });
+						try {
+								await expect(restricted.query(`INSERT INTO identity_account_links
+									(id,source,external_user_id,identity_subject_id,status,linked_at,updated_at)
+									VALUES ($1,'bookwrm',$2,$3,'active',now(),now())`,
+									[randomUUID(), `unfixed-${randomUUID()}`, subjectId]))
+									.rejects.toMatchObject({ code: "42501" });
+						} finally {
+								await restricted.end();
+						}
+
+						await pool.query(`ALTER FUNCTION ${schema}.mirror_bookwrm_account_link() SECURITY DEFINER
+								SET search_path = pg_catalog, ${schema}`);
+						const corrected = new pg.Pool({ connectionString: runtimeDb });
+						try {
+								const externalId = `corrected-${randomUUID()}`;
+								await corrected.query(`INSERT INTO identity_account_links
+									(id,source,external_user_id,identity_subject_id,status,linked_at,updated_at)
+									VALUES ($1,'bookwrm',$2,$3,'active',now(),now())`,
+									[randomUUID(), externalId, subjectId]);
+								expect((await pool.query("SELECT id FROM application_account_links WHERE external_account_id=$1", [externalId])).rows).toHaveLength(1);
+								expect((await pool.query("SELECT id FROM application_account_link_audit WHERE external_account_id=$1", [externalId])).rows).toHaveLength(1);
+
+								await expect(corrected.query(`UPDATE application_account_link_audit SET result='fabricated' WHERE true`))
+									.rejects.toMatchObject({ code: "42501" });
+								await expect(corrected.query(`INSERT INTO application_account_links
+									(id,identity_subject_id,application_id,external_account_id,status,created_at,updated_at)
+									VALUES ($1,$2,$3,'direct-fabrication','active',now(),now())`,
+									[randomUUID(), subjectId, applicationId]))
+									.rejects.toMatchObject({ code: "42501" });
+								await expect(corrected.query(`INSERT INTO identity_account_links
+									(id,source,external_user_id,identity_subject_id,status,linked_at,updated_at)
+									VALUES ($1,'bookwrm',$2,$3,'active',now(),now())`,
+									[randomUUID(), externalId, subjectId]))
+									.rejects.toMatchObject({ code: "23505" });
+							await pool.query("DELETE FROM application_account_link_audit WHERE external_account_id=$1", [externalId]);
+							await pool.query("DELETE FROM application_account_links WHERE external_account_id=$1", [externalId]);
+							await pool.query("DELETE FROM identity_account_links WHERE external_user_id=$1", [externalId]);
+							await corrected.query("BEGIN");
+								const rollbackExternalId = `rollback-${randomUUID()}`;
+								await corrected.query(`INSERT INTO identity_account_links
+									(id,source,external_user_id,identity_subject_id,status,linked_at,updated_at)
+									VALUES ($1,'bookwrm',$2,$3,'active',now(),now())`,
+									[randomUUID(), rollbackExternalId, subjectId]);
+								await corrected.query("ROLLBACK");
+								expect((await pool.query("SELECT id FROM application_account_links WHERE external_account_id=$1", [rollbackExternalId])).rows).toHaveLength(0);
+								expect((await pool.query("SELECT id FROM application_account_link_audit WHERE external_account_id=$1", [rollbackExternalId])).rows).toHaveLength(0);
+						} finally {
+								await corrected.end();
 						}
 				} finally {
 						await pool.end();
