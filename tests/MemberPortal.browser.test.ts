@@ -41,7 +41,7 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 		};
 		await registerMemberPortal(app, {
 				sessions: () => sessions,
-				subject: async () => ({ id: "preview-member", oidcSubject: "preview", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "alex@example.test", email: "alex@example.test", emailVerified: true, displayName: "Alex Morgan", status: "ACTIVE", createdAt: now, updatedAt: now }),
+				subject: async () => ({ id: "preview-member", oidcSubject: "preview", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "maya@example.test", email: "maya@example.test", emailVerified: true, displayName: "Maya Chen", status: "ACTIVE", createdAt: now, updatedAt: now }),
 				methods: async id => [
 						{ id: "email", identitySubjectId: id, methodType: "HAPI_EMAIL", status: "verified", createdAt: now, updatedAt: now },
 						{ id: "google", identitySubjectId: id, methodType: "GOOGLE", status: "linked", createdAt: now, updatedAt: now }
@@ -63,8 +63,8 @@ it("renders accessible member states on mobile, tablet and desktop", async () =>
 						expect(response?.headers()["content-security-policy"]).toContain("default-src 'none'");
 						expect(await page.title()).toBe("My HAPI ID");
 						expect(await page.locator("h1").innerText()).toBe("My HAPI ID");
-						expect(await page.locator(".greeting").innerText()).toBe("Welcome, Alex Morgan");
-						expect(await page.locator(".verified").innerText()).toContain("alex@example.test");
+						expect(await page.locator(".greeting").innerText()).toBe("Welcome, Maya Chen");
+						expect(await page.locator(".verified").innerText()).toContain("maya@example.test");
 						expect(await page.locator('a[href="/account/connected-apps"]').count()).toBe(1);
 						expect(await page.locator(".method").filter({ hasText: "Google" }).innerText()).toContain("Connected · Currently unavailable");
 						expect(await page.locator(".method").filter({ hasText: "Apple" }).innerText()).toContain("Not connected · Currently unavailable");
@@ -176,7 +176,7 @@ it("renders the Security Center with accessible subject-scoped data at all targe
 		const app = Fastify();
 		await registerMemberPortal(app, {
 				sessions: () => sessions,
-				subject: async () => ({ id: "preview-member", oidcSubject: "preview", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "alex@example.test", email: "alex@example.test", emailVerified: true, displayName: "Alex Morgan", status: "ACTIVE", createdAt: now, updatedAt: now }),
+				subject: async () => ({ id: "preview-member", oidcSubject: "preview", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "maya@example.test", email: "maya@example.test", emailVerified: true, displayName: "Maya Chen", status: "ACTIVE", createdAt: now, updatedAt: now }),
 				methods: async id => [
 						{ id: "email", identitySubjectId: id, methodType: "HAPI_EMAIL", status: "verified", createdAt: now, updatedAt: now },
 						{ id: "google", identitySubjectId: id, methodType: "GOOGLE", status: "linked", createdAt: now, updatedAt: now }

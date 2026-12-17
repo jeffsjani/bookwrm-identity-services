@@ -59,7 +59,7 @@ describe("staging console browser authentication", () => {
 				return { id_token: token, access_token: "synthetic-access-token" };
 			});
 			app.get("/jwks", async () => ({ keys: [jwk] }));
-			app.get("/userinfo", async () => ({ sub: "synthetic-subject", email: "jeff@hapiinc.com", email_verified: true }));
+			app.get("/userinfo", async () => ({ sub: "synthetic-subject", email: "maya.member@example.test", email_verified: true }));
 			await registerStagingTestConsole(app, { issuer: STAGING_ISSUER, env: {
 				STAGING_TEST_CONSOLE_ENABLED: "true", STAGING_TEST_CONSOLE_USERNAME: "operator",
 				STAGING_TEST_CONSOLE_PASSWORD: password, STAGING_WEB_CLIENT_SECRET: secret,

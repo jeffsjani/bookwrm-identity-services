@@ -276,11 +276,11 @@ describe("Elite+ staging primary-mailbox guard", () => {
 		const subject = {
 			status: "ACTIVE",
 			primaryProvider: "HAPI_EMAIL",
-			primaryProviderSubject: "jeff@hapiinc.com",
+			primaryProviderSubject: "maya.member@example.test",
 		};
-		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", subject as never, entry)).toBe(true);
-		expect(stagingAliasPrimaryMailboxApproved("jeffjani@gmail.com", subject as never, entry)).toBe(false);
-		expect(stagingAliasPrimaryMailboxApproved("jeff@hapiinc.com", undefined, entry)).toBe(false);
+		expect(stagingAliasPrimaryMailboxApproved("maya.member@example.test", subject as never, entry)).toBe(true);
+		expect(stagingAliasPrimaryMailboxApproved("maya@example.test", subject as never, entry)).toBe(false);
+		expect(stagingAliasPrimaryMailboxApproved("maya.member@example.test", undefined, entry)).toBe(false);
 
 		const memberA = { status: "ACTIVE", primaryProvider: "HAPI_EMAIL", primaryProviderSubject: "member-a-primary@example.test" };
 		expect(stagingAliasPrimaryMailboxApproved("member-a-primary@example.test", memberA as never, entry)).toBe(true);
@@ -481,7 +481,7 @@ describe("Staging browser console", () => {
 		vi.stubEnv("OIDC_ALLOWED_ISSUERS", STAGING_ISSUER);
 		setFlag(true);
 		const f = await emailFixture({ clientId: "staging-web", redirectUri: STAGING_CONSOLE_CALLBACK, console: true,
-			...(scenario !== "REGISTRATION" ? { knownEmail: "jeff@hapiinc.com" } : {}) });
+			...(scenario !== "REGISTRATION" ? { knownEmail: "maya.member@example.test" } : {}) });
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => { throw new Error("unexpected network request"); });
 		const auth = "Basic " + Buffer.from(`operator:${"operator-password-".padEnd(40, "x")}`).toString("base64");
 		const headers = { host: "id-staging.hapiinc.com", "x-forwarded-proto": "https", authorization: auth };
@@ -494,7 +494,7 @@ describe("Staging browser console", () => {
 			const consoleCookie = String(index.headers["set-cookie"]).split(";")[0];
 			const start = await f.app.inject({ method: "POST", url: "/staging-console/start",
 				headers: { ...headers, cookie: consoleCookie, origin: STAGING_ISSUER, "content-type": "application/x-www-form-urlencoded" },
-				payload: new URLSearchParams({ csrf: csrfFrom(index.body), email: "jeff@hapiinc.com" }).toString() });
+				payload: new URLSearchParams({ csrf: csrfFrom(index.body), email: "maya.member@example.test" }).toString() });
 			expect(start.statusCode).toBe(303);
 			const authorizeUrl = new URL(String(start.headers.location));
 			expect(authorizeUrl.origin).toBe(STAGING_ISSUER);
@@ -505,7 +505,7 @@ describe("Staging browser console", () => {
 			const csrf = csrfFrom(emailPage.body);
 			const send = await f.app.inject({ method: "POST", url: "/login/email", headers: {
 				cookie: loginCookie, "content-type": "application/x-www-form-urlencoded"
-			}, payload: new URLSearchParams({ csrf, email: "jeff@hapiinc.com" }).toString() });
+			}, payload: new URLSearchParams({ csrf, email: "maya.member@example.test" }).toString() });
 			expect(send.statusCode).toBe(303);
 			expect(f.delivery.messages).toHaveLength(1);
 			expect(f.delivery.messages[0].purpose).toBe(scenario === "REGISTRATION" ? "REGISTRATION" : "AUTHENTICATION");
@@ -982,7 +982,7 @@ describe("H6 Universal Login", () => {
 
 	it("adds a revocable email alias only to both OIDC surfaces for the sandbox client", async () => {
 		setFlag(true);
-		const primaryEmail = "jeff@hapiinc.com";
+		const primaryEmail = "maya.member@example.test";
 		const stableSubject = randomUUID();
 		const clientSubjects: string[] = [];
 		for (const clientId of [SANDBOX_CLIENT_ID, CLIENT_ID]) {
@@ -1007,7 +1007,7 @@ describe("H6 Universal Login", () => {
 					resolverCalls += 1;
 					if (oidcSubject !== f.subject.oidcSubject || aliasState === "MISSING") return undefined;
 					return aliasState === "ACTIVE"
-						? { email: "jeffjani@gmail.com", emailVerified: true }
+						? { email: "maya@example.test", emailVerified: true }
 						: { email: "unverified-alias@example.com", emailVerified: false };
 				});
 
@@ -1039,10 +1039,10 @@ describe("H6 Universal Login", () => {
 				expect(userinfo.json().sub).toBe(idTokenClaims.sub);
 				clientSubjects.push(String(idTokenClaims.sub));
 				if (clientId === SANDBOX_CLIENT_ID) {
-					expect(idTokenClaims).toMatchObject({ email: "jeffjani@gmail.com", email_verified: true,
-						email_alias: "jeffjani@gmail.com", email_alias_verified: true });
-					expect(userinfo.json()).toMatchObject({ email: "jeffjani@gmail.com", email_verified: true,
-						email_alias: "jeffjani@gmail.com", email_alias_verified: true });
+					expect(idTokenClaims).toMatchObject({ email: "maya@example.test", email_verified: true,
+						email_alias: "maya@example.test", email_alias_verified: true });
+					expect(userinfo.json()).toMatchObject({ email: "maya@example.test", email_verified: true,
+						email_alias: "maya@example.test", email_alias_verified: true });
 					aliasState = "MISSING";
 					const afterRevocation = await f.app.inject({ method: "GET", url: "/userinfo",
 						headers: { authorization: `Bearer ${token.json().access_token}` } });

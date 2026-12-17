@@ -16,7 +16,7 @@ const claims: SandboxProofClaims = {
 	application_id: "application-sandbox-id",
 	client_id: "eliteplus-sso-sandbox",
 	base44_account_id: "6b1c99158bcd9da0d7ef576b",
-	email: "jeffjani@gmail.com",
+	email: "maya@example.test",
 	challenge_id: "challenge-123",
 	nonce: "unpredictable-server-nonce",
 	iat: 1_798_000_000,

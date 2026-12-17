@@ -17,7 +17,7 @@ const secret = Buffer.from("b4b-proof-key-for-tests-32-bytes!!").subarray(0, 32)
 const config = {
 	issuer: "https://base44.example/sso-test",
 	expectedBase44AccountId: "6b1c99158bcd9da0d7ef576b",
-	expectedEmail: "jeffjani@gmail.com",
+	expectedEmail: "maya@example.test",
 	keys: [{ kid: "base44-sandbox-2026-01", secret }]
 };
 const context = {

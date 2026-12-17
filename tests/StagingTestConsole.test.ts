@@ -19,7 +19,7 @@ const authorization = "Basic " + Buffer.from(`operator:${password}`).toString("b
 const headers = { host: "id-staging.hapiinc.com", "x-forwarded-proto": "https", authorization };
 
 async function fixture(scenario = "valid", issuer = STAGING_ISSUER, config: NodeJS.ProcessEnv = env,
-	userinfoEmail = "jeff@hapiinc.com") {
+	userinfoEmail = "maya.member@example.test") {
 	const app = Fastify({ trustProxy: false });
 	await app.register(formbody);
 	const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -49,7 +49,7 @@ async function fixture(scenario = "valid", issuer = STAGING_ISSUER, config: Node
 		email: userinfoEmail, email_verified: true }; });
 	await registerStagingTestConsole(app, { issuer, env: config });
 	await app.ready();
-	async function start(email = "jeff@hapiinc.com") {
+	async function start(email = "maya.member@example.test") {
 		const index = await app.inject({ method: "GET", url: "/staging-console/", headers });
 		const cookie = String(index.headers["set-cookie"]).split(";")[0];
 		const csrf = /name="csrf" value="([^"]+)"/.exec(index.body)?.[1];
@@ -68,10 +68,10 @@ async function fixture(scenario = "valid", issuer = STAGING_ISSUER, config: Node
 
 describe("staging test console", () => {
 	it("requires the verified mailbox, canonical subject and exclusive passkey method", () => {
-		const claims = { sub: "subject", amr: ["passkey"], email: "jeff@hapiinc.com", email_verified: true };
-		const info = { sub: "subject", email: "jeff@hapiinc.com", email_verified: true };
+		const claims = { sub: "subject", amr: ["passkey"], email: "maya.member@example.test", email_verified: true };
+		const info = { sub: "subject", email: "maya.member@example.test", email_verified: true };
 		const validate = (id: typeof claims, userinfo: typeof info, subject?: string) =>
-			validateStagingConsoleUserInfo(id, userinfo, "jeff@hapiinc.com", subject);
+			validateStagingConsoleUserInfo(id, userinfo, "maya.member@example.test", subject);
 		expect(validate(claims, info, "subject")).toBe(true);
 		expect(validate(claims, info)).toBe(false);
 		expect(validate(claims, info, "other-subject")).toBe(false);
@@ -85,27 +85,27 @@ describe("staging test console", () => {
 	it("validates Email OTP, Google and Apple provider claims consistently", () => {
 		const emailSub = "email-subject";
 		expect(validateStagingConsoleUserInfo(
-			{ sub: emailSub, amr: ["email"], email: "jeff@hapiinc.com", email_verified: true },
-			{ sub: emailSub, email: "jeff@hapiinc.com", email_verified: true }, "jeff@hapiinc.com")).toBe(true);
+			{ sub: emailSub, amr: ["email"], email: "maya.member@example.test", email_verified: true },
+			{ sub: emailSub, email: "maya.member@example.test", email_verified: true }, "maya.member@example.test")).toBe(true);
 		expect(validateStagingConsoleUserInfo(
 			{ sub: emailSub, amr: ["email"], email: "different@hapiinc.com", email_verified: true },
-			{ sub: emailSub, email: "different@hapiinc.com", email_verified: true }, "jeff@hapiinc.com")).toBe(false);
+			{ sub: emailSub, email: "different@hapiinc.com", email_verified: true }, "maya.member@example.test")).toBe(false);
 
 		const googleSub = "google-subject";
 		expect(validateStagingConsoleUserInfo(
 			{ sub: googleSub, amr: ["google", "fed"], email: "google-user@example.com", email_verified: true },
-			{ sub: googleSub, email: "google-user@example.com", email_verified: true }, "jeff@hapiinc.com")).toBe(true);
+			{ sub: googleSub, email: "google-user@example.com", email_verified: true }, "maya.member@example.test")).toBe(true);
 		expect(validateStagingConsoleUserInfo(
 			{ sub: googleSub, amr: ["google", "fed"], email: "google-user@example.com", email_verified: true },
-			{ sub: "other-subject", email: "google-user@example.com", email_verified: true }, "jeff@hapiinc.com")).toBe(false);
+			{ sub: "other-subject", email: "google-user@example.com", email_verified: true }, "maya.member@example.test")).toBe(false);
 
 		const appleSub = "apple-subject";
 		expect(validateStagingConsoleUserInfo(
 			{ sub: appleSub, amr: ["apple", "fed"], email: "relay@privaterelay.appleid.com", email_verified: true },
-			{ sub: appleSub, email: "relay@privaterelay.appleid.com", email_verified: true }, "jeff@hapiinc.com")).toBe(true);
+			{ sub: appleSub, email: "relay@privaterelay.appleid.com", email_verified: true }, "maya.member@example.test")).toBe(true);
 		expect(validateStagingConsoleUserInfo(
 			{ sub: appleSub, amr: ["email", "fed"], email: "wrong@example.com", email_verified: true },
-			{ sub: appleSub, email: "wrong@example.com", email_verified: true }, "jeff@hapiinc.com")).toBe(false);
+			{ sub: appleSub, email: "wrong@example.com", email_verified: true }, "maya.member@example.test")).toBe(false);
 	});
 
 	it("requires operator credentials on every endpoint regardless of forwarding headers", async () => {
@@ -253,7 +253,7 @@ describe("staging test console", () => {
 	])("checks passkey callback against the canonical account: $scenario, $status, $subject", async ({ scenario, subject, status, passed }) => {
 		const lookup = vi.spyOn(identityRegistry, "findByProvider").mockResolvedValue({
 			id: "identity-id", oidcSubject: subject, primaryProvider: "HAPI_EMAIL",
-			primaryProviderSubject: "jeff@hapiinc.com", email: "jeff@hapiinc.com", emailVerified: true,
+			primaryProviderSubject: "maya.member@example.test", email: "maya.member@example.test", emailVerified: true,
 			status, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
 		});
 		const f = await fixture(scenario);
@@ -264,7 +264,7 @@ describe("staging test console", () => {
 			const results = await f.app.inject({ method: "GET", url: "/staging-console/results", headers: { ...headers, cookie } });
 			expect(results.body).toContain(passed ? "Test passed" : "Test failed");
 			expect(results.body).toContain(`${passed ? "PASS" : "FAIL"}: UserInfo matches the test mailbox (PASSKEY)`);
-			expect(lookup).toHaveBeenCalledWith("HAPI_EMAIL", "jeff@hapiinc.com");
+			expect(lookup).toHaveBeenCalledWith("HAPI_EMAIL", "maya.member@example.test");
 		} finally { await f.app.close(); lookup.mockRestore(); }
 	});
 
@@ -285,7 +285,7 @@ describe("staging test console", () => {
 		try {
 			const index = await f.app.inject({ method: "GET", url: "/staging-console/", headers });
 			expect(index.statusCode).toBe(200);
-			expect(index.body).toMatch(/<input id="email" name="email" type="email" required maxlength="254" value="jeff@hapiinc\.com">/);
+			expect(index.body).toMatch(/<input id="email" name="email" type="email" required maxlength="254" value="maya\.member@example\.test">/);
 		} finally { await f.app.close(); }
 	});
 
@@ -327,7 +327,7 @@ describe("staging test console", () => {
 				expect(response.statusCode).toBe(400);
 				expect(response.body).toContain("Invalid email");
 			}
-			expect((await post({ csrf, email: "jeff@hapiinc.com" })).statusCode).toBe(303);
+			expect((await post({ csrf, email: "maya.member@example.test" })).statusCode).toBe(303);
 			expect(f.tokenCalls()).toBe(0);
 		} finally { await f.app.close(); }
 	});

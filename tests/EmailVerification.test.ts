@@ -42,13 +42,13 @@ describe("H2 challenge lifecycle", () => {
 	});
 	it("SANDBOX_ALIAS proof is purpose-bound and cannot consume EMAIL_CHANGE evidence", async () => {
 		const { service, provider, repository } = fixture();
-		const started = await service.start(context, "jeffjani@gmail.com", "SANDBOX_ALIAS");
+		const started = await service.start(context, "maya@example.test", "SANDBOX_ALIAS");
 		expect((await repository.findById(started.challengeId))?.purpose).toBe("SANDBOX_ALIAS");
 		const verified = await service.verify(context, started.challengeId, provider.messages[0].code, "SANDBOX_ALIAS");
-		await expect(service.consume(context, verified.verificationId, "jeffjani@gmail.com", "EMAIL_CHANGE"))
+		await expect(service.consume(context, verified.verificationId, "maya@example.test", "EMAIL_CHANGE"))
 			.rejects.toMatchObject({ code: "INVALID_EVIDENCE" });
-		await expect(service.consume(context, verified.verificationId, "jeffjani@gmail.com", "SANDBOX_ALIAS"))
-			.resolves.toMatchObject({ email: "jeffjani@gmail.com", purpose: "SANDBOX_ALIAS" });
+		await expect(service.consume(context, verified.verificationId, "maya@example.test", "SANDBOX_ALIAS"))
+			.resolves.toMatchObject({ email: "maya@example.test", purpose: "SANDBOX_ALIAS" });
 	});
 	it("restricts OTP starts and existing challenges to the exact pilot allowlist", async () => {
 		const repository = new InMemoryVerificationChallengeRepository();
