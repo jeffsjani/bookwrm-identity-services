@@ -40,9 +40,30 @@ export function defaultReadinessChecks(app: FastifyInstance): ReadinessChecks {
 						name: "base44",
 						probe: () => identityService.health(),
 						breakerState: () => identityCircuitBreaker.getSnapshot().state,
+						configurationState: base44HealthConfigurationState,
+						required: base44HealthRequired,
 						logger: app.log
 				})
 		};
+}
+
+export function base44HealthConfigurationState():
+		"disabled" | "optional_unconfigured" | "required_unconfigured" | "configured" {
+		const enabled = configuration.get("HAPI_BASE44_HEALTH_ENABLED")?.trim().toLowerCase() === "true";
+		if (!enabled) return "disabled";
+		const configured = Boolean(
+				configuration.get("BASE44_BASE_URL")?.trim() &&
+				configuration.get("IDENTITY_API_PATH")?.trim() &&
+				configuration.get("BOOKWRM_IDENTITY_API_KEY")?.trim()
+		);
+		if (!configured) {
+				return base44HealthRequired() ? "required_unconfigured" : "optional_unconfigured";
+		}
+		return "configured";
+}
+
+export function base44HealthRequired(): boolean {
+		return configuration.get("HAPI_BASE44_HEALTH_REQUIRED")?.trim().toLowerCase() === "true";
 }
 
 export async function registerHealthRoutes(app: FastifyInstance, checks: ReadinessChecks = defaultReadinessChecks(app)): Promise<void> {
@@ -80,7 +101,9 @@ export async function registerHealthRoutes(app: FastifyInstance, checks: Readine
 				const keysLoaded = checks.signingKeysLoaded();
 				const providerReady = checks.providerReady();
 
-				const ready = configurationLoaded && redisInitialized && databaseConnected && migrationsReady && keysLoaded && providerReady;
+				const base44Ready = !checks.base44.isRequired() || base44.status === "healthy";
+				const ready = configurationLoaded && redisInitialized && databaseConnected && migrationsReady &&
+						keysLoaded && providerReady && base44Ready;
 				if (!ready) {
 						reply.code(503);
 				}

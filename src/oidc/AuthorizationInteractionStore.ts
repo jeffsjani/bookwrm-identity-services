@@ -40,6 +40,12 @@ export type AuthorizationInteraction = {
 		email?: string;
 		emailVerified?: boolean;
 		name?: string;
+		primaryEmail?: string;
+		primaryEmailVerified?: boolean;
+		sharedEmail?: string;
+		sharedEmailVerified?: boolean;
+		applicationName?: string;
+		consentFingerprint?: string;
 		authenticationMethod?: "HAPI_EMAIL" | "PRIVATEID_FACE" | "APPLE" | "GOOGLE" | "PASSKEY";
 		authenticatedAt?: string;
 		assurance?: "email_otp" | "face" | "federated";

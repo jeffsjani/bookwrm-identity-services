@@ -96,6 +96,21 @@ export class StagingAliasEnrollmentCore {
 		return Boolean(await new PostgresProductionAliasRepository(this.pool).resolveActiveAlias(context, this.approval));
 	}
 
+	async getActiveStatus(context: ProductionAliasLookup): Promise<{ active: boolean; expiresAt?: string }> {
+		if (context.identitySubjectId !== this.approval.identitySubjectId) return { active: false };
+		const resolved = await new PostgresProductionAliasRepository(this.pool).resolveActiveAlias(context, this.approval);
+		if (!resolved) return { active: false };
+		const result = await this.pool.query<{ expires_at: Date }>(`SELECT expires_at
+			FROM application_verified_email_bindings
+			WHERE identity_subject_id=$1 AND tenant_id=$2 AND application_id=$3 AND client_id=$4
+				AND external_account_id=$5 AND verified_email=$6 AND status='ACTIVE' AND expires_at > clock_timestamp()
+			ORDER BY expires_at DESC LIMIT 1`,
+			[context.identitySubjectId, context.tenantId, context.applicationId, context.clientId,
+				this.approval.externalAccountId, this.approval.email]);
+		const expiresAt = result.rows[0]?.expires_at;
+		return expiresAt ? { active: true, expiresAt: expiresAt.toISOString() } : { active: false };
+	}
+
 	// Context must come from the caller's authenticated HAPI session, never from form data.
 	async issueChallenge(context: AuthenticatedStagingContext): Promise<string> {
 		return withPostgresTransaction(async client => {

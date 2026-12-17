@@ -16,6 +16,7 @@ import {
 		ApplicationAccountLinkError,
 		APPLICATION_OWNERSHIP_PROOF_AUDIENCE
 } from "../identity/ApplicationAccountLinkCeremony.js";
+import { OwnershipBridgeUnavailable } from "../identity/ownershipProof/Base44OwnershipProofBridge.js";
 import type { FederatedAuthorizationService } from "../identity/federation/FederatedAuthorizationService.js";
 import type { FederatedIdentityTokenVerifier, VerifiedFederatedIdentity } from "../identity/federation/FederatedIdentityTypes.js";
 import { FederationTransactionStore, type FederationTransaction } from "../identity/federation/FederationTransactionStore.js";
@@ -27,7 +28,6 @@ import {
 } from "../identity/sessions/HapiSessionService.js";
 import type { HapiSession } from "../models/HapiSession.js";
 import type { ExternalIdentityProvider, IdentityAuthenticationMethod } from "../models/ExternalIdentity.js";
-import { OwnershipBridgeUnavailable } from "../identity/ownershipProof/Base44OwnershipProofBridge.js";
 import type { ElitePlusOwnershipPilotScope } from "../identity/ownershipProof/ElitePlusOwnershipProofComposition.js";
 import { OIDCRateLimiter } from "../oidc/infrastructure/OIDCRateLimiter.js";
 import { RefreshTokenRotationService } from "../oidc/refresh/RefreshTokenRotationService.js";

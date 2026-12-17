@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { siApple } from "simple-icons";
 
-export const HAPI_DESIGN_TOKENS = `color-scheme:light;--ink:#172b28;--muted:#52645e;--green:#176b4d;--green-dark:#104d39;--line:#d6e1d9;--surface:#fff;--background:#f8faf8;--accent:#b35b2c;--focus:#a8451f`;
+export const HAPI_DESIGN_TOKENS = `color-scheme:light;--ink:#071E49;--muted:#334E68;--green:#006FC4;--green-dark:#005AA3;--line:#D8E8F5;--surface:#fff;--background:#EFF8FF;--accent:#54CBFF;--focus:#0074D4`;
 
 const resolveIcon = createRequire(import.meta.url).resolve;
 const lucide = (name: string) => readFileSync(resolveIcon(`lucide-static/icons/${name}.svg`), "utf8")

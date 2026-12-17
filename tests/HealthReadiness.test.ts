@@ -1,9 +1,10 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { registerHealthRoutes, type ReadinessChecks } from "../src/routes/health.js";
+import { base44HealthConfigurationState, base44HealthRequired, registerHealthRoutes, type ReadinessChecks } from "../src/routes/health.js";
 import { DependencyHealthMonitor } from "../src/infrastructure/DependencyHealthMonitor.js";
 import { ApiError } from "../src/utils/ApiError.js";
+import { configuration } from "../src/config/ConfigurationService.js";
 
 type Harness = {
 		app: FastifyInstance;
@@ -15,6 +16,8 @@ const apps: FastifyInstance[] = [];
 
 afterEach(async () => {
 		await Promise.all(apps.splice(0).map((app) => app.close()));
+		vi.unstubAllEnvs();
+		configuration.reload();
 });
 
 async function harness(options: {
@@ -23,6 +26,8 @@ async function harness(options: {
 		now?: () => number;
 		overrides?: Partial<ReadinessChecks>;
 		logger?: { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn> };
+		configurationState?: () => "disabled" | "optional_unconfigured" | "required_unconfigured" | "configured";
+		required?: () => boolean;
 } = {}): Promise<Harness> {
 		const probe = vi.fn(options.probe ?? (async () => ({ success: true, data: { status: "healthy" } })));
 		const base44 = new DependencyHealthMonitor({
@@ -30,7 +35,9 @@ async function harness(options: {
 				probe,
 				breakerState: options.breakerState ?? (() => "closed"),
 				now: options.now,
-				logger: options.logger
+				logger: options.logger,
+				configurationState: options.configurationState,
+				required: options.required
 		});
 		const checks: ReadinessChecks = {
 				configurationLoaded: () => true,
@@ -62,6 +69,70 @@ async function readyAfterProbe(h: Harness) {
 }
 
 describe("H6.2 core readiness isolation", () => {
+		it("disabled Base44 adapter does not probe and reports disabled", async () => {
+				const h = await harness({ configurationState: () => "disabled" });
+				const result = await ready(h.app);
+
+				expect(result.statusCode).toBe(200);
+				expect(result.body.dependencies).toEqual({ base44: "disabled" });
+				expect(h.probe).not.toHaveBeenCalled();
+		});
+
+		it("optional unconfigured Base44 adapter reports no upstream failure", async () => {
+				const h = await harness({ configurationState: () => "optional_unconfigured" });
+				const result = await ready(h.app);
+
+				expect(result.statusCode).toBe(200);
+				expect(result.body.dependencies).toEqual({ base44: "optional_unconfigured" });
+				expect(h.probe).not.toHaveBeenCalled();
+		});
+
+		it("required unconfigured Base44 adapter blocks readiness", async () => {
+				const h = await harness({
+						configurationState: () => "required_unconfigured",
+						required: () => true
+				});
+				const result = await ready(h.app);
+
+				expect(result.statusCode).toBe(503);
+				expect(result.body.dependencies).toEqual({ base44: "required_unconfigured" });
+				expect(h.probe).not.toHaveBeenCalled();
+		});
+
+		it("required Base44 timeout blocks readiness and remains degraded", async () => {
+				const h = await harness({
+						probe: async () => { throw ApiError.timeout({ action: "health" }); },
+						configurationState: () => "configured",
+						required: () => true
+				});
+				const result = await readyAfterProbe(h);
+
+				expect(result.statusCode).toBe(503);
+				expect(result.body.dependencies).toEqual({ base44: "degraded" });
+		});
+
+		it("partial and missing Base44 configuration resolves without fabricating an HTTP failure", () => {
+				vi.stubEnv("HAPI_BASE44_HEALTH_ENABLED", "true");
+				vi.stubEnv("HAPI_BASE44_HEALTH_REQUIRED", "false");
+				vi.stubEnv("BASE44_BASE_URL", "");
+				vi.stubEnv("IDENTITY_API_PATH", "/health");
+				vi.stubEnv("BOOKWRM_IDENTITY_API_KEY", "");
+				configuration.reload();
+				expect(base44HealthRequired()).toBe(false);
+				expect(base44HealthConfigurationState()).toBe("optional_unconfigured");
+
+				vi.stubEnv("HAPI_BASE44_HEALTH_REQUIRED", "true");
+				configuration.reload();
+				expect(base44HealthRequired()).toBe(true);
+				expect(base44HealthConfigurationState()).toBe("required_unconfigured");
+
+				vi.stubEnv("BASE44_BASE_URL", "https://identity.example.com");
+				vi.stubEnv("IDENTITY_API_PATH", "/api/identity");
+				vi.stubEnv("BOOKWRM_IDENTITY_API_KEY", "test-key");
+				configuration.reload();
+				expect(base44HealthConfigurationState()).toBe("configured");
+		});
+
 		it("core healthy + Base44 healthy -> ready 200 and base44 healthy", async () => {
 				const h = await harness();
 				const result = await readyAfterProbe(h);

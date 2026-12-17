@@ -1062,6 +1062,18 @@ export class OIDCService {
 								// Identity Registry here, so an Identity Registry update after code issuance is never missed.
 							const currentClaims = await this.resolveClaimsForClient(
 								codeRecord.userSub, clientId, codeRecord.scope, codeRecord.authenticationMethod);
+							if (codeRecord.consentFingerprint) {
+								const liveConsentFingerprint = await this.resolveConsentFingerprint({
+									id: codeRecord.userId,
+									sub: codeRecord.userSub,
+									...(codeRecord.authenticationMethod ? { authenticationMethod: codeRecord.authenticationMethod } : {})
+								}, clientId, codeRecord.scope);
+								if (liveConsentFingerprint !== codeRecord.consentFingerprint) {
+									error = "Consent information changed";
+									reply.code(400);
+									return { error: "invalid_grant", error_description: "Invalid or expired authorization code" };
+								}
+							}
 							const authenticatedUser: AuthenticatedUser = {
 									id: codeRecord.userId,
 									sub: codeRecord.userSub,
@@ -1441,7 +1453,8 @@ export class OIDCService {
 				requireSandboxLease(clientId, registered.application.id, registered.tenant.id, subject.email);
 		}
 
-		private async issueAuthorizationRedirect(user: AuthenticatedUser, context: PendingAuthorizationContext): Promise<string> {
+		private async issueAuthorizationRedirect(user: AuthenticatedUser, context: PendingAuthorizationContext,
+				consentFingerprint?: string): Promise<string> {
 				if (context.clientId === this.elitePlusOwnershipPilot?.clientId) {
 						throw new VerificationError("UNAUTHORIZED", 403);
 				}
@@ -1454,6 +1467,12 @@ export class OIDCService {
 						if (!(error instanceof ProductionAliasClaimDenied)) throw error;
 						throw new VerificationError("PRODUCTION_ALIAS_REQUIRED", 403);
 					}
+				}
+				if (consentFingerprint) {
+						const liveFingerprint = await this.resolveConsentFingerprint(user, context.clientId, context.scope);
+						if (liveFingerprint !== consentFingerprint) {
+								throw new VerificationError("CONSENT_INFORMATION_CHANGED", 409);
+						}
 				}
 				await this.requireSandboxSubject(context.clientId, user.sub, user.authenticationMethod);
 				requireSandboxLeaseBinding(context.clientId, context.sandboxLease);
@@ -1476,7 +1495,8 @@ export class OIDCService {
 							authenticationMethod: user.authenticationMethod,
 							authenticatedAt: user.authenticatedAt
 						} : {}),
-						...(user.passkeyCredentialId ? { passkeyCredentialId: user.passkeyCredentialId } : {})
+						...(user.passkeyCredentialId ? { passkeyCredentialId: user.passkeyCredentialId } : {}),
+						...(consentFingerprint ? { consentFingerprint } : {})
 				});
 				await this.requireSandboxSubject(context.clientId, user.sub, user.authenticationMethod);
 				requireSandboxLeaseBinding(context.clientId, context.sandboxLease);
@@ -1739,9 +1759,11 @@ export class OIDCService {
 								googleAvailable: externalAllowed && Boolean(this.federatedService("GOOGLE")),
 								passkeyAvailable: !pilot && featureFlags.isPasskeyAuthenticationEnabled() &&
 										registration.application.allowedAuthenticationMethods.includes("PASSKEY"),
-								...(canContinue ? { continueAs: premium
-										? (continuation.subject.emailVerified && continuation.subject.email ? continuation.subject.email : "your account")
-										: continuation.subject.email ?? continuation.subject.displayName ?? "your account" } : {}),
+								...(canContinue ? { continueAs: featureFlags.isOneHapiBlueUiEnabled()
+										? continuation.subject.displayName?.trim() || "your account"
+										: premium
+											? (continuation.subject.emailVerified && continuation.subject.email ? continuation.subject.email : "your account")
+											: continuation.subject.email ?? continuation.subject.displayName ?? "your account" } : {}),
 								...(canContinue && featureFlags.isAccountLinkingApiEnabled() && featureFlags.isGoogleFederationEnabled()
 										? { manageSignIn: true } : {}),
 								...(errorMessage !== undefined ? { error: errorMessage } : {}) }));
@@ -1765,16 +1787,65 @@ export class OIDCService {
 								return expired(reply);
 						}
 						const consent = loaded.interaction.blueConsent;
-						const brandName = loaded.interaction.clientId.startsWith("eliteplus")
-								? "Elite+" : loaded.interaction.binding?.tenantName || "HAPI";
-						return send(reply, 200, consentPage({
-								tenantName: loaded.interaction.binding?.tenantName,
-								clientId: loaded.interaction.clientId,
-								brandName,
-								csrf: loaded.interaction.csrf,
-								email: consent.email,
-								name: consent.name,
-						}));
+						try {
+								const live = await this.resolveConsentSnapshot({
+										id: consent.id,
+										sub: consent.sub,
+										...(consent.email !== undefined ? { email: consent.email } : {}),
+										...(consent.emailVerified !== undefined ? { emailVerified: consent.emailVerified } : {}),
+										...(consent.name !== undefined ? { name: consent.name } : {}),
+										...(consent.authenticationMethod !== undefined ? { authenticationMethod: consent.authenticationMethod } : {}),
+										...(consent.authenticatedAt !== undefined ? { authenticatedAt: consent.authenticatedAt } : {}),
+										...(consent.assurance !== undefined ? { assurance: consent.assurance } : {})
+								}, loaded.interaction);
+								if (!consent.consentFingerprint || live.consentFingerprint !== consent.consentFingerprint) {
+										logUniversalLoginDiagnostic(app, {
+												event: "CONSENT_INFORMATION_CHANGED",
+												route: "GET /login/consent",
+												clientId: loaded.interaction.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+										return send(reply, 409, messagePage({
+												title: "Consent changed",
+												message: "The authorized information changed. Start sign-in again to review the new information."
+										}));
+								}
+								if (requiresVerifiedAlias(loaded.interaction.clientId)) {
+										logUniversalLoginDiagnostic(app, {
+												event: "ALIAS_RESOLUTION_SUCCEEDED",
+												route: "GET /login/consent",
+												clientId: loaded.interaction.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+								}
+								const brandName = live.applicationName || loaded.interaction.binding?.tenantName || "HAPI";
+								return send(reply, 200, consentPage({
+										tenantName: loaded.interaction.binding?.tenantName,
+										clientId: loaded.interaction.clientId,
+										brandName,
+										csrf: loaded.interaction.csrf,
+										primaryEmail: live.primaryEmail,
+										primaryEmailVerified: live.primaryEmailVerified,
+										sharedEmail: live.sharedEmail,
+										sharedEmailVerified: live.sharedEmailVerified,
+										name: live.name,
+										accountIdentifier: live.sub,
+								}));
+						} catch (error) {
+								if (error instanceof ProductionAliasClaimDenied || error instanceof VerificationError) {
+										logUniversalLoginDiagnostic(app, {
+												event: requiresVerifiedAlias(loaded.interaction.clientId) ? "ALIAS_RESOLUTION_DENIED" : "CONSENT_INFORMATION_UNAVAILABLE",
+												route: "GET /login/consent",
+												clientId: loaded.interaction.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+										return send(reply, 403, messagePage({
+												title: "Consent unavailable",
+												message: "The verified application information is no longer eligible. Start sign-in again or choose another account."
+										}));
+								}
+								throw error;
+						}
 				});
 				app.post("/login/consent", { bodyLimit: 4096 }, async (request, reply) => {
 						const loaded = await load(request, reply, true, "POST /login/consent");
@@ -1783,6 +1854,44 @@ export class OIDCService {
 								return expired(reply);
 						}
 						const consent = loaded.interaction.blueConsent;
+						try {
+								const live = await this.resolveConsentSnapshot({
+										id: consent.id,
+										sub: consent.sub,
+										...(consent.email !== undefined ? { email: consent.email } : {}),
+										...(consent.emailVerified !== undefined ? { emailVerified: consent.emailVerified } : {}),
+										...(consent.name !== undefined ? { name: consent.name } : {}),
+										...(consent.authenticationMethod !== undefined ? { authenticationMethod: consent.authenticationMethod } : {}),
+										...(consent.authenticatedAt !== undefined ? { authenticatedAt: consent.authenticatedAt } : {}),
+										...(consent.assurance !== undefined ? { assurance: consent.assurance } : {})
+								}, loaded.interaction);
+								if (!consent.consentFingerprint || live.consentFingerprint !== consent.consentFingerprint) {
+										logUniversalLoginDiagnostic(app, {
+												event: "CONSENT_INFORMATION_CHANGED",
+												route: "POST /login/consent",
+												clientId: loaded.interaction.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+										return send(reply, 409, messagePage({
+												title: "Consent changed",
+												message: "The authorized information changed. No authorization was issued. Start sign-in again to review the new information."
+										}));
+								}
+						} catch (error) {
+								if (error instanceof ProductionAliasClaimDenied || error instanceof VerificationError) {
+										logUniversalLoginDiagnostic(app, {
+												event: requiresVerifiedAlias(loaded.interaction.clientId) ? "ALIAS_RESOLUTION_DENIED" : "CONSENT_INFORMATION_UNAVAILABLE",
+												route: "POST /login/consent",
+												clientId: loaded.interaction.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+										return send(reply, 403, messagePage({
+												title: "Consent unavailable",
+												message: "The verified application information is no longer eligible. No authorization was issued."
+										}));
+								}
+								throw error;
+						}
 						const consumed = await this.interactions.consume(loaded.handle);
 						if (!consumed || !consumed.blueConsent) return expired(reply);
 						const principal: AuthenticatedUser = {
@@ -1795,12 +1904,39 @@ export class OIDCService {
 								...(consent.authenticatedAt !== undefined ? { authenticatedAt: consent.authenticatedAt } : {}),
 								...(consent.assurance !== undefined ? { assurance: consent.assurance } : {}),
 						};
-						const redirect = await this.issueAuthorizationRedirect(principal, consumed.authorization);
+						let redirect: string;
+						try {
+								redirect = await this.issueAuthorizationRedirect(
+										principal,
+										consumed.authorization,
+										consent.consentFingerprint
+								);
+						} catch (error) {
+								if (error instanceof VerificationError && error.code === "CONSENT_INFORMATION_CHANGED") {
+										logUniversalLoginDiagnostic(app, {
+												event: "CONSENT_INFORMATION_CHANGED",
+												route: "POST /login/consent",
+												clientId: consumed.clientId,
+												correlationId: diagnosticCorrelationId(loaded.handle)
+										});
+										return send(reply, 409, messagePage({
+												title: "Consent changed",
+												message: "The authorized information changed before the code was issued. No authorization was issued."
+										}));
+								}
+								throw error;
+						}
 						const cookies = [this.interactionCookie(null)];
 						const sessionCookie = await this.maybeEstablishSession(request, principal, consumed.clientId);
 						if (sessionCookie) cookies.push(...sessionCookie);
 						await this.requireSandboxSubject(consumed.clientId, principal.sub, principal.authenticationMethod);
 						requireSandboxLeaseBinding(consumed.clientId, consumed.authorization.sandboxLease);
+						logUniversalLoginDiagnostic(app, {
+								event: "CONSENT_ACCEPTED",
+								route: "POST /login/consent",
+								clientId: consumed.clientId,
+								correlationId: diagnosticCorrelationId(loaded.handle)
+						});
 						reply.header("Set-Cookie", cookies);
 						reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
 						return reply.redirect(redirect, 303);
@@ -1814,6 +1950,12 @@ export class OIDCService {
 						if (loaded.interaction.authorization.state) {
 								target.searchParams.set("state", loaded.interaction.authorization.state);
 						}
+						logUniversalLoginDiagnostic(app, {
+								event: "CONSENT_CANCELLED",
+								route: "POST /login/consent/cancel",
+								clientId: loaded.interaction.clientId,
+								correlationId: diagnosticCorrelationId(loaded.handle)
+						});
 						reply.header("Set-Cookie", this.interactionCookie(null));
 						reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
 						return reply.redirect(target.toString(), 303);
@@ -1899,18 +2041,10 @@ export class OIDCService {
 												.send({ redirect: "/login/passkey/manage" });
 								}
 								if (featureFlags.isOneHapiBlueUiEnabled()) {
+										const consent = await this.resolveConsentSnapshot(principal, loaded.interaction);
 										const saved = await this.interactions.save(loaded.handle, {
 												...loaded.interaction,
-												blueConsent: {
-														id: principal.id,
-														sub: principal.sub,
-														...(principal.email !== undefined ? { email: principal.email } : {}),
-														...(principal.emailVerified !== undefined ? { emailVerified: principal.emailVerified } : {}),
-														...(principal.name !== undefined ? { name: principal.name } : {}),
-														authenticationMethod: "PASSKEY",
-														authenticatedAt: principal.authenticatedAt,
-														assurance: principal.assurance,
-												},
+												blueConsent: consent
 										});
 										if (!saved) return reply.code(400).send({ error: "invalid_challenge" });
 										return reply.header("Set-Cookie", this.interactionCookie(loaded.handle))
@@ -2449,18 +2583,10 @@ export class OIDCService {
 										const principal = verification.mode === "REGISTRATION" ? verification.principal
 												: await interactive.consumeResult(authority, verification.authenticationResult);
 										if (!await connectVerifiedApple(principal, interaction)) return linkConflict();
+										const consent = await this.resolveConsentSnapshot(principal, interaction);
 										const saved = await this.interactions.save(loaded.handle, {
 												...interaction,
-												blueConsent: {
-														id: principal.id,
-														sub: principal.sub,
-														...(principal.email !== undefined ? { email: principal.email } : {}),
-														...(principal.emailVerified !== undefined ? { emailVerified: principal.emailVerified } : {}),
-														...(principal.name !== undefined ? { name: principal.name } : {}),
-														...(principal.authenticationMethod !== undefined ? { authenticationMethod: principal.authenticationMethod } : {}),
-														...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
-														...(principal.assurance !== undefined ? { assurance: principal.assurance } : {}),
-												},
+												blueConsent: consent
 										});
 										if (!saved) return expired(reply);
 										reply.header("Set-Cookie", [this.interactionCookie(loaded.handle)]);
@@ -2964,6 +3090,110 @@ export class OIDCService {
 				emailAlias: alias.email,
 				emailAliasVerified: true
 			};
+		}
+
+		private async resolveConsentSnapshot(principal: AuthenticatedUser, interaction: AuthorizationInteraction): Promise<{
+				id: string;
+				sub: string;
+				email?: string;
+				emailVerified?: boolean;
+				name?: string;
+				primaryEmail?: string;
+				primaryEmailVerified?: boolean;
+				sharedEmail?: string;
+				sharedEmailVerified?: boolean;
+				applicationName?: string;
+				consentFingerprint: string;
+				authenticationMethod?: AuthenticatedUser["authenticationMethod"];
+				authenticatedAt?: string;
+				assurance?: "email_otp" | "face" | "federated";
+		}> {
+				const subject = await identityRegistry.findByOidcSubject(principal.sub);
+				if (!subject || subject.status !== "ACTIVE" || subject.oidcSubject !== principal.sub ||
+						subject.id !== principal.id) {
+						throw new VerificationError("UNAUTHORIZED", 401);
+				}
+				const registered = await resolveRegisteredClient(interaction.clientId, this.clientAuthority);
+				if (!interaction.binding ||
+						interaction.binding.tenantId !== registered.tenant.id ||
+						interaction.binding.applicationId !== registered.application.id) {
+						throw new VerificationError("UNAUTHORIZED", 401);
+				}
+				const claims = await this.resolveClaimsForClient(
+						principal.sub,
+						interaction.clientId,
+						interaction.authorization.scope,
+						principal.authenticationMethod
+				);
+				const scopes = new Set(interaction.authorization.scope.split(/\s+/).filter(Boolean));
+				const primaryEmail = claims.primaryEmail ?? claims.email;
+				const primaryEmailVerified = claims.primaryEmailVerified ?? claims.emailVerified;
+				const sharedEmail = scopes.has("email") ? claims.email : undefined;
+				const sharedEmailVerified = scopes.has("email") ? claims.emailVerified : undefined;
+				const name = scopes.has("profile") ? claims.name : undefined;
+				const consentFingerprint = createHash("sha256").update(JSON.stringify({
+						identitySubjectId: subject.id,
+						oidcSubject: subject.oidcSubject,
+						tenantId: registered.tenant.id,
+						applicationId: registered.application.id,
+						clientId: interaction.clientId,
+						scope: interaction.authorization.scope,
+						primaryEmail: primaryEmail ?? null,
+						primaryEmailVerified: primaryEmailVerified === true,
+						sharedEmail: sharedEmail ?? null,
+						sharedEmailVerified: sharedEmailVerified === true,
+						name: name ?? null
+				})).digest("base64url");
+				return {
+						id: subject.id,
+						sub: subject.oidcSubject,
+						...(sharedEmail !== undefined ? { email: sharedEmail } : {}),
+						...(sharedEmailVerified !== undefined ? { emailVerified: sharedEmailVerified } : {}),
+						...(name !== undefined ? { name } : {}),
+						...(primaryEmail !== undefined ? { primaryEmail } : {}),
+						...(primaryEmailVerified !== undefined ? { primaryEmailVerified } : {}),
+						...(sharedEmail !== undefined ? { sharedEmail } : {}),
+						...(sharedEmailVerified !== undefined ? { sharedEmailVerified } : {}),
+						applicationName: registered.application.name,
+						consentFingerprint,
+						...(principal.authenticationMethod !== undefined ? { authenticationMethod: principal.authenticationMethod } : {}),
+						...(principal.authenticatedAt !== undefined ? { authenticatedAt: principal.authenticatedAt } : {}),
+						...(principal.assurance !== undefined ? { assurance: principal.assurance } : {})
+				};
+		}
+
+		private async resolveConsentFingerprint(principal: AuthenticatedUser, clientId: string, scope: string): Promise<string> {
+				const subject = await identityRegistry.findByOidcSubject(principal.sub);
+				if (!subject || subject.status !== "ACTIVE" || subject.oidcSubject !== principal.sub ||
+						subject.id !== principal.id) {
+						throw new VerificationError("UNAUTHORIZED", 401);
+				}
+				const registered = await resolveRegisteredClient(clientId, this.clientAuthority);
+				const claims = await this.resolveClaimsForClient(
+						principal.sub,
+						clientId,
+						scope,
+						principal.authenticationMethod
+				);
+				const scopes = new Set(scope.split(/\s+/).filter(Boolean));
+				const primaryEmail = claims.primaryEmail ?? claims.email;
+				const primaryEmailVerified = claims.primaryEmailVerified ?? claims.emailVerified;
+				const sharedEmail = scopes.has("email") ? claims.email : undefined;
+				const sharedEmailVerified = scopes.has("email") ? claims.emailVerified : undefined;
+				const name = scopes.has("profile") ? claims.name : undefined;
+				return createHash("sha256").update(JSON.stringify({
+						identitySubjectId: subject.id,
+						oidcSubject: subject.oidcSubject,
+						tenantId: registered.tenant.id,
+						applicationId: registered.application.id,
+						clientId,
+						scope,
+						primaryEmail: primaryEmail ?? null,
+						primaryEmailVerified: primaryEmailVerified === true,
+						sharedEmail: sharedEmail ?? null,
+						sharedEmailVerified: sharedEmailVerified === true,
+						name: name ?? null
+				})).digest("base64url");
 		}
 
 		private async resolveVerifiedAliasForClient(oidcSubject: string, clientId: string, scope: string,

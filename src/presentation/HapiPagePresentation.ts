@@ -24,8 +24,8 @@ const CLIENT_BRANDS: Readonly<Record<string, ClientBrand>> = {
 		brandName: "Bookwrm",
 		logo: "bookwrm-sprouting-books",
 		tokens: {
-			primary: "#176b4d", background: "#fbfaf6", foreground: "#172321",
-			surface: "#ffffff", border: "#dce5df", focus: "#176b4d"
+			primary: "#006FC4", background: "#EFF8FF", foreground: "#071E49",
+			surface: "#FFFFFF", border: "#D8E8F5", focus: "#0074D4"
 		},
 		supportCopy: "Secure identity powered by HAPI ID"
 	}
@@ -33,15 +33,15 @@ const CLIENT_BRANDS: Readonly<Record<string, ClientBrand>> = {
 
 const STYLE = `
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f4f5f7;color:#1c1e21}
-main{width:100%;max-width:400px;margin:24px;padding:32px;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
-h1{font-size:1.4rem;margin:0 0 8px}p{line-height:1.45;margin:0 0 16px;color:#44474c}
+font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#EFF8FF;color:#071E49}
+main{width:100%;max-width:400px;margin:24px;padding:32px;background:#fff;border:1px solid #D8E8F5;border-radius:16px;box-shadow:0 24px 70px rgba(21,78,125,.13)}
+h1{font-size:1.4rem;margin:0 0 8px}p{line-height:1.45;margin:0 0 16px;color:#334E68}
 form{margin:0 0 12px}label{display:block;font-weight:600;margin:0 0 6px}
-input[type=email],input[type=text]{width:100%;padding:12px;font-size:1rem;border:1px solid #c4c7cc;border-radius:8px;margin:0 0 12px}
-button{width:100%;padding:12px;font-size:1rem;font-weight:600;border-radius:8px;border:1px solid #1b4dd6;background:#1b4dd6;color:#fff;cursor:pointer}
-button.secondary{background:#fff;color:#1b4dd6}a{color:#1b4dd6}
-.error{color:#a4161a;background:#fdecec;border-radius:8px;padding:10px 12px}.notice{color:#0c5132;background:#e6f4ea;border-radius:8px;padding:10px 12px}
-footer{margin-top:24px;font-size:.8rem;color:#6b6f76;text-align:center}
+input[type=email],input[type=text]{width:100%;padding:12px;font-size:1rem;border:1px solid #D8E8F5;border-radius:10px;margin:0 0 12px}
+button{width:100%;padding:12px;font-size:1rem;font-weight:600;border-radius:10px;border:1px solid #006FC4;background:#006FC4;color:#fff;cursor:pointer}
+button.secondary{background:#fff;color:#071E49}a{color:#006FC4}
+.error{color:#B42318;background:#FFF1F0;border-radius:8px;padding:10px 12px}.notice{color:#13795B;background:#EFFAF6;border-radius:8px;padding:10px 12px}
+footer{margin-top:24px;font-size:.8rem;color:#334E68;text-align:center}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 `;
 
@@ -51,34 +51,34 @@ body.bookwrm{background:var(--brand-background);color:var(--brand-foreground);pa
 border-radius:20px;box-shadow:0 12px 40px rgba(24,55,42,.08)}
 .bookwrm h1{font-size:clamp(1.8rem,7vw,2.35rem);line-height:1.12;letter-spacing:-.035em;margin:0 0 12px;color:var(--brand-foreground)}
 .bookwrm .step-heading{font-size:1.15rem;font-weight:700;margin:22px 0 8px;color:var(--brand-foreground)}
-.bookwrm p{color:#46534e}
+.bookwrm p{color:#334E68}
 .bookwrm .brand-logo{display:block;width:58px;height:58px;margin:0 0 22px}
 .bookwrm .welcome-copy{font-size:1.08rem;margin-bottom:24px}
 .bookwrm .progress{margin:0 0 10px;color:var(--brand-primary);font-weight:700;font-size:.75rem;letter-spacing:.09em}
 .bookwrm label{color:var(--brand-foreground)}
 .bookwrm input[type=email],.bookwrm input[type=text]{border-color:var(--brand-border);padding:14px;border-radius:10px;color:var(--brand-foreground)}
 .bookwrm input[type=text].otp-code{height:58px;border:0;border-radius:10px;
-background-color:#f7faf8;background-image:linear-gradient(90deg,var(--brand-border) 1px,transparent 1px);
+background-color:#EFF8FF;background-image:linear-gradient(90deg,var(--brand-border) 1px,transparent 1px);
 background-size:calc(100% / 6) 100%;box-shadow:inset 0 0 0 1px var(--brand-border);text-align:center;
 font-size:1.5rem;font-weight:650;letter-spacing:.42em;font-variant-numeric:tabular-nums;padding-left:.42em}
 .bookwrm button{background:var(--brand-primary);border-color:var(--brand-primary);border-radius:10px;padding:14px}
 .bookwrm button.secondary{background:var(--brand-surface);color:var(--brand-primary)}
 .bookwrm a{color:var(--brand-primary)}
 .bookwrm button:focus-visible,.bookwrm input:focus-visible,.bookwrm a:focus-visible{outline:3px solid var(--brand-focus);outline-offset:3px}
-.bookwrm footer{color:#52615a}`;
+.bookwrm footer{color:#334E68}`;
 
 const UNIVERSAL_STYLE = `
 :root{${HAPI_DESIGN_TOKENS}}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--background);color:var(--ink);font:16px "Avenir Next","Trebuchet MS","Segoe UI",sans-serif}
-.universal-header{background:#153d31;color:#fff}.universal-bar{max-width:1120px;min-height:72px;margin:auto;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;gap:16px}.hapi-wordmark{font-size:1.4rem;font-weight:800}.header-label{font-size:.75rem;font-weight:700;color:#d4e6dc;text-transform:uppercase}
+.universal-header{background:#071E49;color:#fff}.universal-bar{max-width:1120px;min-height:72px;margin:auto;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;gap:16px}.hapi-wordmark{font-size:1.4rem;font-weight:800}.header-label{font-size:.75rem;font-weight:700;color:#C5D9EC;text-transform:uppercase}
 .universal-main{width:min(100% - 40px,480px);margin:56px auto 36px}.universal-card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:36px;box-shadow:0 12px 40px rgba(23,43,40,.06)}
 .universal-eyebrow{display:flex;align-items:center;gap:8px;margin:0 0 14px;color:var(--green);font-size:.75rem;font-weight:800;text-transform:uppercase}.universal-eyebrow:before{content:"";width:16px;height:2px;background:var(--accent)}
 .universal-card h1{font-size:2rem;line-height:1.15;margin:0 0 12px;overflow-wrap:anywhere}.universal-card p{color:var(--muted);line-height:1.5;margin:0 0 18px;overflow-wrap:anywhere}.universal-card form{margin:0 0 12px}.universal-card label{display:block;font-weight:700;margin:0 0 8px}
-.universal-card input[type=email],.universal-card input[type=text]{width:100%;min-height:50px;padding:12px 14px;margin:0 0 14px;border:1px solid #aebfb4;border-radius:6px;color:var(--ink);background:#fff;font:inherit}
+.universal-card input[type=email],.universal-card input[type=text]{width:100%;min-height:50px;padding:12px 14px;margin:0 0 14px;border:1px solid #A9CBE4;border-radius:10px;color:var(--ink);background:#fff;font:inherit}
 .universal-card button{width:100%;min-height:50px;padding:12px 16px;border:1px solid var(--green);border-radius:6px;background:var(--green);color:#fff;font:700 .95rem "Avenir Next","Trebuchet MS","Segoe UI",sans-serif;cursor:pointer;overflow-wrap:anywhere;transition:background .16s ease,border-color .16s ease}.universal-card button:hover{background:var(--green-dark)}
-.universal-card button.secondary,.universal-card button.method-button{background:#fff;color:var(--ink);border-color:#b9c9bf}.universal-card button.secondary:hover,.universal-card button.method-button:hover{background:#edf4ef;border-color:var(--green)}
-.universal-card .method-button{display:flex;align-items:center;justify-content:center;gap:12px}.method-button svg{width:20px;height:20px;flex:none}.method-button.google svg{color:#1a5db4}.universal-card button.passkey-manage{min-height:44px;background:transparent;border:0;color:var(--green-dark);padding:10px;font-size:.9rem}.universal-card button.passkey-manage:hover{background:#edf4ef;text-decoration:underline}.universal-card a,.universal-card summary{color:var(--green-dark);font-weight:700}.universal-card a:focus-visible,.universal-card button:focus-visible,.universal-card input:focus-visible,.universal-card summary:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
-.universal-card .error,.universal-card .notice{border-left:3px solid #ad451f;background:#fff2eb;color:#702d15;padding:12px 14px;border-radius:4px}.universal-card .notice{border-color:var(--green);background:#e8f4ec;color:var(--green-dark)}
-.universal-card .progress{font-size:.75rem;font-weight:800;color:var(--green);margin:0 0 8px}.universal-card .step-heading{font-size:1.05rem;font-weight:700;margin-bottom:8px}.universal-card .otp-code{text-align:center;font-size:1.35rem;font-weight:700}.universal-card details{margin:16px 0}.universal-card summary{cursor:pointer;min-height:44px;display:flex;align-items:center}.universal-card details[open] summary{margin-bottom:10px}.universal-card .returning{padding:16px;border-left:3px solid #8bb9a1;background:#edf5ef;margin-bottom:16px;overflow-wrap:anywhere}.universal-card .returning p{margin:0;color:var(--ink);font-weight:700}
+.universal-card button.secondary,.universal-card button.method-button{background:#fff;color:var(--ink);border-color:#A9CBE4}.universal-card button.secondary:hover,.universal-card button.method-button:hover{background:#EDF8FF;border-color:var(--green)}
+.universal-card .method-button{display:flex;align-items:center;justify-content:center;gap:12px}.method-button svg{width:20px;height:20px;flex:none}.method-button.google svg{color:#1a5db4}.universal-card button.passkey-manage{min-height:44px;background:transparent;border:0;color:var(--green-dark);padding:10px;font-size:.9rem}.universal-card button.passkey-manage:hover{background:#EDF8FF;text-decoration:underline}.universal-card a,.universal-card summary{color:var(--green-dark);font-weight:700}.universal-card a:focus-visible,.universal-card button:focus-visible,.universal-card input:focus-visible,.universal-card summary:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.universal-card .error,.universal-card .notice{border-left:3px solid #ad451f;background:#fff2eb;color:#702d15;padding:12px 14px;border-radius:4px}.universal-card .notice{border-color:var(--green);background:#EFFAF6;color:var(--green-dark)}
+.universal-card .progress{font-size:.75rem;font-weight:800;color:var(--green);margin:0 0 8px}.universal-card .step-heading{font-size:1.05rem;font-weight:700;margin-bottom:8px}.universal-card .otp-code{text-align:center;font-size:1.35rem;font-weight:700}.universal-card details{margin:16px 0}.universal-card summary{cursor:pointer;min-height:44px;display:flex;align-items:center}.universal-card details[open] summary{margin-bottom:10px}.universal-card .returning{padding:16px;border-left:3px solid #54CBFF;background:#EDF8FF;margin-bottom:16px;overflow-wrap:anywhere}.universal-card .returning p{margin:0;color:var(--ink);font-weight:700}
 .universal-card .brand-logo{width:36px;height:36px;margin:0 0 14px}.universal-footer{color:var(--muted);font-size:.8rem;text-align:center;margin:24px 0}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:600px){.universal-bar{padding:14px 20px;min-height:68px}.universal-main{margin:28px auto}.universal-card{padding:26px 22px}.universal-card h1{font-size:1.65rem}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
@@ -124,7 +124,8 @@ export const otpSubmitScript = (verifyingLabel = "Signing in", resendAfterSecond
 		if (resending || submitting) return;
 		if (remaining <= 0) {
 			resendButton.disabled = false;
-			resendStatus.textContent = "You can request a new code now.";
+			resendButton.textContent = "Resend code";
+			resendStatus.textContent = "Resend code is available.";
 			if (countdown) clearInterval(countdown);
 			countdown = null;
 			return;
@@ -132,12 +133,13 @@ export const otpSubmitScript = (verifyingLabel = "Signing in", resendAfterSecond
 		resendButton.disabled = true;
 		const minutes = Math.floor(remaining / 60);
 		const seconds = remaining % 60;
-		resendStatus.textContent = "You can request a new code in " +
-			(minutes > 0 ? String(minutes) + ":" : "0:") + String(seconds).padStart(2, "0");
+		const countdownText = (minutes > 0 ? String(minutes) + ":" : "0:") + String(seconds).padStart(2, "0");
+		resendButton.textContent = "Resend code in " + countdownText;
+		resendStatus.textContent = "You can request a new code when the countdown ends.";
 		remaining -= 1;
 	}
+	updateResendCountdown();
 	if (remaining > 0) {
-		updateResendCountdown();
 		countdown = setInterval(updateResendCountdown, 1000);
 	}
 	function submitOnce(event) {
@@ -169,6 +171,7 @@ export type HapiPageInput = {
 	body: string;
 	script?: string;
 	brand?: ClientBrand;
+	context?: string;
 	// Optional small step label rendered above the heading (e.g. "STEP 2 OF 2").
 	eyebrow?: string;
 	fallbackFooter?: string;
@@ -186,6 +189,7 @@ export function renderHapiPage(input: HapiPageInput): RenderedHapiPage {
 	if (input.oneHapiBlue) {
 		return renderOneHapiBlueAuthPage({
 			title, heading, body, script, brandName: brand?.brandName,
+			context: input.context,
 			appearance: "system", formActionSelf: input.formActionSelf, connectSelf: input.connectSelf,
 		});
 	}

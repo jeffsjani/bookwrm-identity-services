@@ -32,7 +32,7 @@ export type StagingVerifiedAliasRouteDependencies = {
 	sessions: Pick<HapiSessionService, "resolveSession" | "verifyCsrfToken" | "isRecentlyAuthenticated">;
 	authority: H1ClientAuthority;
 	enrollment: Pick<StagingAliasEnrollmentCore, "issueChallenge" | "beginMailboxVerification" | "verifyMailbox" |
-		"activate" | "hasActiveAlias" | "approvedEmail" | "consentVersion">;
+		"activate" | "hasActiveAlias" | "getActiveStatus" | "approvedEmail" | "consentVersion">;
 	approval: Readonly<StagingApproval>;
 	subjects: Pick<IdentityRegistry, "findById">;
 	issuer: string;
@@ -81,56 +81,88 @@ function pageScript(csrf: string, consentVersion: string, email: string): string
 		return result;
 	}
 	const consentBody = () => ({ accepted: $("alias-consent").checked === true, email, version: consentVersion });
-	$("issue-challenge").addEventListener("click", async () => {
+	if ($("issue-challenge")) $("issue-challenge").addEventListener("click", async () => {
+		const button = $("issue-challenge");
+		button.disabled = true;
 		try {
 			const issued = await post("/challenges", {});
 			challenge = issued.challenge;
 			$("challenge-value").value = challenge;
 			$("attestation-stage").hidden = false;
-			show("Sign this challenge in Elite+ HAPI SSO Staging within two minutes, then paste the signed attestation.");
-		} catch (error) { show("Could not issue a challenge: " + error.message, true); }
+			show("Sign this challenge in the verified application within two minutes, then paste the signed attestation.");
+		} catch (error) { show("Could not issue a challenge: " + error.message, true); button.disabled = false; }
 	});
 	$("submit-attestation").addEventListener("click", async () => {
+		const button = $("submit-attestation");
+		button.disabled = true;
 		try {
 			await post("/attestation", { challenge, attestation: $("attestation-value").value.trim(), consent: consentBody() });
 			$("attestation-value").value = "";
 			$("verify-stage").hidden = false;
-			show("HAPI sent a verification code to the Base44 account email.");
-		} catch (error) { show("Attestation rejected: " + error.message, true); }
+			show("A verification code was sent to the registered application email.");
+		} catch (error) { show("Attestation rejected: " + error.message, true); button.disabled = false; }
 	});
 	$("verify-form").addEventListener("submit", async event => {
 		event.preventDefault();
+		const submit = event.submitter;
+		if (submit) submit.disabled = true;
 		try {
 			await post("/email/verify", { challenge, code: $("alias-code").value.trim(), consent: consentBody() });
 			await post("/activate", { challenge, consent: consentBody() });
 			$("verify-stage").hidden = true;
 			$("attestation-stage").hidden = true;
-			show("Verified email activated. Return to Elite+ HAPI SSO Staging and sign in with HAPI ID again.");
-		} catch (error) { show("Verification failed: " + error.message, true); }
+			if ($("issue-challenge")) $("issue-challenge").hidden = true;
+			if ($("alias-success")) $("alias-success").hidden = false;
+			$("alias-state").textContent = "Email verified.";
+			show("Email verified. The active state has been refreshed.");
+			window.setTimeout(() => window.location.reload(), 250);
+		} catch (error) { show("Verification failed: " + error.message, true); if (submit) submit.disabled = false; }
 	});
 })();`;
 }
 
-function renderPage(input: { primaryEmail: string; aliasEmail: string; accountId: string; active: boolean; csrf: string; consentVersion: string }) {
+function renderPage(input: {
+	primaryEmail: string;
+	aliasEmail: string;
+	accountId: string;
+	active: boolean;
+	expiresAt?: string;
+	applicationName: string;
+	returnUrl?: string;
+	csrf: string;
+	consentVersion: string;
+}) {
+	const activeText = input.active
+		? `Email verified${input.expiresAt ? ` — staging expires ${escapeHtml(new Date(input.expiresAt).toUTCString())}` : ""}.`
+		: "No verified email is active yet.";
+	const returnAction = input.returnUrl
+		? `<form><a class="primary" href="${escapeHtml(input.returnUrl)}">Continue to ${escapeHtml(input.applicationName)}</a></form>`
+		: `<form><a class="primary" href="/login">Continue to HAPI ID sign-in</a></form>`;
+	const success = input.active
+		? `<div id="alias-success" class="success-indicator" role="status" aria-live="polite"><strong>Email verified</strong><p>Your HAPI ID is connected to your existing ${escapeHtml(input.applicationName)} account.</p></div><p id="alias-state">${activeText}</p>`
+		: `<div id="alias-success" class="success-indicator" role="status" aria-live="polite" hidden><strong>Email verified</strong><p>Your HAPI ID is connected to your existing ${escapeHtml(input.applicationName)} account.</p></div><p id="alias-state" role="status" aria-live="polite">${activeText}</p>`;
 	return renderHapiPage({
-		title: "Verify Elite+ staging email | HAPI ID",
-		heading: "Verify your Elite+ staging email",
-		universal: true,
+		title: `Verify ${input.applicationName} email | HAPI ID`,
+		heading: input.active ? `Your ${escapeHtml(input.applicationName)} email is verified` : `Verify your ${escapeHtml(input.applicationName)} email`,
+		context: `SIGN IN TO ${input.applicationName}`.toUpperCase(),
+		oneHapiBlue: true,
 		connectSelf: true,
 		script: pageScript(input.csrf, input.consentVersion, input.aliasEmail),
-		body: `<p>HAPI ID account: <strong>${escapeHtml(input.primaryEmail)}</strong></p>
-<p>Elite+ staging account email: <strong>${escapeHtml(input.aliasEmail)}</strong></p>
-<p id="alias-state">${input.active ? "A verified Elite+ staging email is already active." : "No verified Elite+ staging email is active yet."}</p>
-<button id="issue-challenge" type="button">Start verification</button>
+		body: `<p>Your HAPI ID: <strong>${escapeHtml(input.primaryEmail)}</strong> <span>Verified</span></p>
+<p>Verified application: <strong>${escapeHtml(input.applicationName)}</strong></p>
+<p>Verified email: <strong>${escapeHtml(input.aliasEmail)}</strong></p>
+${success}
+${input.active ? "" : '<button id="issue-challenge" type="button">Start verification</button>'}
 <div id="attestation-stage" hidden><label for="challenge-value">HAPI challenge (single use, two minutes)</label>
 <input id="challenge-value" type="text" readonly autocomplete="off" spellcheck="false">
-<label for="attestation-value">Signed Elite+ staging attestation</label>
+<label for="attestation-value">Signed ${escapeHtml(input.applicationName)} staging attestation</label>
 <textarea id="attestation-value" rows="4" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-<label><input id="alias-consent" type="checkbox"> I consent to linking Elite+ staging account ${escapeHtml(input.accountId)} to my HAPI ID and sharing the verified email ${escapeHtml(input.aliasEmail)} with Elite+ HAPI SSO Staging. My HAPI ID and primary email do not change.</label>
+<label><input id="alias-consent" type="checkbox"> I consent to using the verified email ${escapeHtml(input.aliasEmail)} with ${escapeHtml(input.applicationName)}. My HAPI ID and primary email do not change.</label>
 <button id="submit-attestation" type="button">Verify attestation and send code</button></div>
 <div id="verify-stage" hidden><form id="verify-form">
 <label for="alias-code">HAPI verification code</label><input id="alias-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,9}" maxlength="9" required>
 <button type="submit">Verify and activate</button></form></div>
+${returnAction}
 <p id="flow-status" class="notice" role="status" aria-live="polite"></p>`
 	});
 }
@@ -140,13 +172,23 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 	const { sessions, approval } = dependencies;
 	const issuerOrigin = new URL(dependencies.issuer).origin;
 
-	type Authorized = { context: AuthenticatedStagingContext; session: HapiSession; primaryEmail: string };
+	type Authorized = {
+		context: AuthenticatedStagingContext;
+		session: HapiSession;
+		primaryEmail: string;
+		applicationName: string;
+		returnUrl?: string;
+	};
 	const authenticate = async (request: FastifyRequest, reply: FastifyReply, page: boolean): Promise<Authorized | undefined> => {
 		reply.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
 		const deny = (status: number, error: string) => {
 			if (!page) return reply.code(status).send({ error });
+			const expired = status === 401 || status === 428;
 			const rendered = renderHapiPage({ title: "HAPI ID | Elite+ staging", heading: "Sign in again to continue",
-				body: `<p>${escapeHtml("Return to Elite+ HAPI SSO Staging and sign in with your HAPI ID.")}</p>`, universal: true });
+				body: `<p role="status" aria-live="polite">${escapeHtml(expired
+					? "Your HAPI sign-in expired or needs renewal. Return to the application and sign in with HAPI ID again."
+					: "This sign-in is not authorized for Elite+ HAPI SSO Staging.")}</p>
+<p><a href="${escapeHtml(issuerOrigin)}/login">Sign in again</a></p>`, universal: true });
 			return reply.code(status).header("X-Frame-Options", "DENY").header("Content-Security-Policy", rendered.contentSecurityPolicy)
 				.type("text/html; charset=utf-8").send(rendered.html);
 		};
@@ -198,7 +240,10 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 			return {
 				session, primaryEmail: subject.email,
 				context: { clientId: approval.clientId, applicationId: approval.applicationId, tenantId: approval.tenantId,
-					identitySubjectId: subject.id, oidcSubject: subject.oidcSubject, sessionId: session.id }
+					identitySubjectId: subject.id, oidcSubject: subject.oidcSubject, sessionId: session.id },
+				applicationName: application.name,
+				...(target.redirectUris.find(uri => /^https:\/\//i.test(uri.trim()))
+					? { returnUrl: target.redirectUris.find(uri => /^https:\/\//i.test(uri.trim())) } : {})
 			};
 		} catch (error) {
 			if (error instanceof HapiSessionError) {
@@ -227,11 +272,15 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 	app.get(prefix, async (request, reply) => {
 		const authorized = await authenticate(request, reply, true);
 		if (!authorized) return reply;
+		const status = await dependencies.enrollment.getActiveStatus(authorized.context);
 		const rendered = renderPage({
 			primaryEmail: authorized.primaryEmail,
 			aliasEmail: dependencies.enrollment.approvedEmail,
 			accountId: approval.externalAccountId,
-			active: await dependencies.enrollment.hasActiveAlias(authorized.context),
+			active: status.active,
+			expiresAt: status.expiresAt,
+			applicationName: authorized.applicationName,
+			returnUrl: authorized.returnUrl,
 			csrf: cookie(request, HAPI_CSRF_COOKIE)!,
 			consentVersion: dependencies.enrollment.consentVersion
 		});
@@ -243,8 +292,13 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 		const authorized = await authenticate(request, reply, false);
 		if (!authorized || !body(emptyBody, request, reply)) return reply;
 		try {
-			return { challenge: await dependencies.enrollment.issueChallenge(authorized.context), expiresInSeconds: 120 };
-		} catch (error) { return sendFailure(reply, error); }
+			const result = await dependencies.enrollment.issueChallenge(authorized.context);
+			app.log.info({ event: "VERIFIED_ALIAS_CHALLENGE_ISSUED", clientId: approval.clientId, correlationId: request.id }, "Verified alias challenge issued");
+			return { challenge: result, expiresInSeconds: 120 };
+		} catch (error) {
+			app.log.warn({ event: "VERIFIED_ALIAS_CHALLENGE_FAILED", clientId: approval.clientId, correlationId: request.id }, "Verified alias challenge failed");
+			return sendFailure(reply, error);
+		}
 	});
 
 	app.post(`${prefix}/attestation`, routeOptions, async (request, reply) => {
@@ -276,7 +330,11 @@ export async function registerStagingVerifiedAliasRoutes(app: FastifyInstance,
 		if (!input) return reply;
 		try {
 			await dependencies.enrollment.activate(authorized.context, input.challenge, input.consent);
+			app.log.info({ event: "VERIFIED_ALIAS_ACTIVATED", clientId: approval.clientId, correlationId: request.id }, "Verified alias activated");
 			return { active: true };
-		} catch (error) { return sendFailure(reply, error); }
+		} catch (error) {
+			app.log.warn({ event: "VERIFIED_ALIAS_ACTIVATION_FAILED", clientId: approval.clientId, correlationId: request.id }, "Verified alias activation failed");
+			return sendFailure(reply, error);
+		}
 	});
 }

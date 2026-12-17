@@ -18,4 +18,7 @@ export type OIDCAuthorizationCode = {
 		passkeyCredentialId?: string;
 		authenticatedAt?: string;
 		sandboxLease?: string;
+		// Opaque snapshot fingerprint for Blue consent; mutable claims are still re-resolved at
+		// redemption, while this fingerprint prevents a changed alias/email set from using the code.
+		consentFingerprint?: string;
 };

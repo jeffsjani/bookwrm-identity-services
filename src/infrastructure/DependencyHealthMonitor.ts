@@ -1,4 +1,11 @@
-export type DependencyHealthStatus = "unknown" | "healthy" | "degraded" | "unavailable";
+export type DependencyHealthStatus =
+		| "unknown"
+		| "disabled"
+		| "optional_unconfigured"
+		| "required_unconfigured"
+		| "healthy"
+		| "degraded"
+		| "unavailable";
 
 export type DependencyFailureReason = "timeout" | "circuit_open" | "upstream_error" | "rejected" | "error";
 
@@ -21,6 +28,8 @@ export type DependencyHealthMonitorOptions = {
 		now?: () => number;
 		breakerState?: () => string;
 		logger?: DependencyHealthLogger;
+		configurationState?: () => "disabled" | "optional_unconfigured" | "required_unconfigured" | "configured";
+		required?: () => boolean;
 };
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
@@ -38,6 +47,8 @@ export class DependencyHealthMonitor {
 		private readonly now: () => number;
 		private readonly breakerState?: () => string;
 		private readonly logger?: DependencyHealthLogger;
+		private readonly configurationState?: () => "disabled" | "optional_unconfigured" | "required_unconfigured" | "configured";
+		private readonly required?: () => boolean;
 
 		constructor(options: DependencyHealthMonitorOptions) {
 				this.name = options.name;
@@ -46,6 +57,8 @@ export class DependencyHealthMonitor {
 				this.now = options.now ?? (() => Date.now());
 				this.breakerState = options.breakerState;
 				this.logger = options.logger;
+				this.configurationState = options.configurationState;
+				this.required = options.required;
 		}
 
 		getSnapshot(): DependencyHealthSnapshot {
@@ -53,6 +66,11 @@ export class DependencyHealthMonitor {
 		}
 
 		observe(): DependencyHealthSnapshot {
+				const configured = this.configurationState?.();
+				if (configured && configured !== "configured") {
+						this.setConfigurationSnapshot(configured);
+						return this.getSnapshot();
+				}
 				const stale = this.lastStartedAt === undefined || this.now() - this.lastStartedAt >= this.refreshIntervalMs;
 				if (stale && !this.inFlight) {
 						void this.refresh();
@@ -65,12 +83,21 @@ export class DependencyHealthMonitor {
 				if (this.inFlight) {
 						return this.inFlight;
 				}
+				const configured = this.configurationState?.();
+				if (configured && configured !== "configured") {
+						this.setConfigurationSnapshot(configured);
+						return Promise.resolve(this.getSnapshot());
+				}
 
 				this.lastStartedAt = this.now();
 				this.inFlight = this.runProbe().finally(() => {
 						this.inFlight = undefined;
 				});
 				return this.inFlight;
+		}
+
+		isRequired(): boolean {
+				return this.required?.() === true;
 		}
 
 		async settled(): Promise<DependencyHealthSnapshot> {
@@ -92,6 +119,11 @@ export class DependencyHealthMonitor {
 				next.latencyMs = Math.max(0, this.now() - startedAt);
 				this.record(next);
 				return this.getSnapshot();
+		}
+
+		private setConfigurationSnapshot(status: "disabled" | "optional_unconfigured" | "required_unconfigured"): void {
+				const next: DependencyHealthSnapshot = { status };
+				this.record(next);
 		}
 
 		private classifyFailure(error: unknown): DependencyHealthSnapshot {

@@ -61,7 +61,13 @@ export type UniversalLoginDiagnosticEvent =
 	| "UNIVERSAL_LOGIN_EMAIL_VERIFIED"
 	| "UNIVERSAL_LOGIN_INTERACTION_CONSUMED"
 	| "UNIVERSAL_LOGIN_INTERACTION_FAILED"
-	| "UNIVERSAL_LOGIN_OIDC_REDIRECT_ISSUED";
+	| "UNIVERSAL_LOGIN_OIDC_REDIRECT_ISSUED"
+	| "CONSENT_INFORMATION_CHANGED"
+	| "ALIAS_RESOLUTION_SUCCEEDED"
+	| "ALIAS_RESOLUTION_DENIED"
+	| "CONSENT_INFORMATION_UNAVAILABLE"
+	| "CONSENT_ACCEPTED"
+	| "CONSENT_CANCELLED";
 
 // Strict allowlist: only these fields may ever be attached to a Universal Login diagnostic log
 // line. Keeping this as a typed object (rather than a free-form bag) is itself the safeguard

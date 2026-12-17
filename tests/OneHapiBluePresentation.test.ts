@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { configuration } from "../src/config/ConfigurationService.js";
 import { featureFlags } from "../src/config/FeatureFlagService.js";
 import { renderOneHapiBlueAccountPage, renderOneHapiBlueAuthPage } from "../src/presentation/OneHapiBluePresentation.js";
-import { chooserPage, consentPage } from "../src/oidc/UniversalLoginPages.js";
+import { chooserPage, codePage, consentPage } from "../src/oidc/UniversalLoginPages.js";
 
 describe("One HAPI Blue Wellness presentation", () => {
 	it("is default-off", () => {
@@ -74,19 +74,43 @@ describe("One HAPI Blue Wellness presentation", () => {
 		configuration.reload();
 	});
 
-	it("puts passkeys first only for eligible returning-member chooser state", () => {
+	it("keeps email, Apple, Google and passkey in the established Blue returning-member order", () => {
 		const previous = process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
 		process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = "true";
 		configuration.reload();
 		const returning = chooserPage({
 			csrf: "synthetic-csrf",
 			emailAvailable: true,
+			appleAvailable: true,
+			googleAvailable: true,
 			passkeyAvailable: true,
 			continueAs: "maya@example.test",
 		});
-		expect(returning.html.indexOf("Continue with Passkey")).toBeLessThan(returning.html.indexOf("Continue as maya@example.test"));
-		expect(returning.html.indexOf("Continue with Passkey")).toBeLessThan(returning.html.indexOf("Continue with Email"));
+		expect(returning.html).toContain("Welcome back, Maya.");
+		expect(returning.html).toContain("Use email instead");
+		expect(returning.html).toContain("Use another account");
+		expect(returning.html.indexOf("Continue with Passkey")).toBeLessThan(returning.html.indexOf("Use email instead"));
 		expect(returning.html).not.toContain("Manage passkeys");
+		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
+		configuration.reload();
+	});
+
+	it("renders an expired OTP as unavailable with a primary request action", () => {
+		const previous = process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
+		process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = "true";
+		configuration.reload();
+		const page = codePage({
+			csrf: "synthetic-csrf",
+			error: "This code has expired. Request a new code to continue.",
+			resendAfterSeconds: 0,
+			codeExpired: true,
+		});
+		expect(page.html).toContain("This code has expired.");
+		expect(page.html).toContain('id="code"');
+		expect(page.html).toContain("disabled");
+		expect(page.html).toContain('id="resend-submit"');
+		expect(page.html).not.toContain("Verified email evidence expired");
 		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
 		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
 		configuration.reload();
@@ -106,7 +130,12 @@ describe("One HAPI Blue Wellness presentation", () => {
 		expect(rendered.html).toContain("Maya Chen");
 		expect(rendered.html).toContain("maya.chen@example.invalid");
 		expect(rendered.html).toContain("Sign out of HAPI ID");
-		expect(rendered.html).toContain("Manage passkeys");
+		expect(rendered.html).toContain("My HAPI ID");
+		expect(rendered.html).toContain("Connected applications");
+		expect(rendered.html).toContain("Sign-in and security");
+		expect(rendered.html).toContain("Devices and sessions");
+		expect(rendered.html).toContain("Privacy and permissions");
+		expect(rendered.html).toContain("Account recovery");
 		expect(rendered.html).toContain('href="/account/security"');
 		expect(rendered.html).toContain('data-hapi-appearance="dark"');
 		expect(rendered.html).not.toContain("HAPI Commerce memberships");
@@ -121,14 +150,23 @@ describe("One HAPI Blue Wellness presentation", () => {
 			clientId: "eliteplus-sso-sandbox",
 			brandName: "Elite+",
 			csrf: "synthetic-csrf",
-			name: "Maya Chen",
-			email: "maya.chen@example.invalid",
+			primaryEmail: "maya.hapi@example.invalid",
+			primaryEmailVerified: true,
+			sharedEmail: "maya.chen@example.invalid",
+			sharedEmailVerified: true,
+			accountIdentifier: "synthetic-hapi-subject-maya",
 		});
 		expect(page.html).toContain("Connect to Elite+");
+		expect(page.html).toContain("Your HAPI ID");
+		expect(page.html).toContain("Information shared with Elite+");
+		expect(page.html).toContain("maya.hapi@example.invalid");
 		expect(page.html).toContain("maya.chen@example.invalid");
-		expect(page.html).toContain("unique account identifier");
+		expect(page.html).toContain("Unique account identifier");
+		expect(page.html).toContain("synthetic-hapi-subject-maya");
 		expect(page.html).not.toContain("OIDC");
 		expect(page.html).not.toContain("284167");
+		expect(page.html).not.toContain("Display name");
+		expect(page.html).not.toContain("Maya Chen");
 		if (previous === undefined) delete process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED;
 		else process.env.HAPI_ONE_HAPI_BLUE_UI_ENABLED = previous;
 		configuration.reload();

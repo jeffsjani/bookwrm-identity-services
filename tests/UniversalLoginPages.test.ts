@@ -110,7 +110,7 @@ describe("client-aware Universal Login presentation", () => {
 		expect(visibleText).toContain("Send My Code");
 		expect(visibleText).toContain("Secure identity powered by HAPI ID");
 		expect(branded.html).toContain('aria-label="Bookwrm"');
-		expect(branded.html).toContain("--brand-primary:#176b4d");
+		expect(branded.html).toContain("--brand-primary:#006FC4");
 		expect(visibleText)
 			.not.toMatch(/OIDC|H2|H3|H4|IdentitySubject|AuthorizationInteraction|provider|authenticationResult/i);
 		expect(generic.html).not.toContain("Welcome to Bookwrm");
@@ -165,7 +165,8 @@ describe("client-aware Universal Login presentation", () => {
 		code.value = "012345";
 		expect(code.value).toBe("012345");
 		expect(resend.disabled).toBe(true);
-		expect(resendStatus.textContent).toBe("You can request a new code in 0:02");
+		expect(resend.textContent).toBe("Resend code in 0:02");
+		expect(resendStatus.textContent).toBe("You can request a new code when the countdown ends.");
 	});
 });
 
