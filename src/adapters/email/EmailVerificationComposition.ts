@@ -291,7 +291,7 @@ async function verifyInteractiveEmail(authentication: EmailAuthenticationService
 		}
 		await options.verification.consume(authorized.context, proof.verificationId,
 			challenge.destinationNormalized, "AUTHENTICATION");
-		throw new EmailAuthenticationError("NO_ELIGIBLE_IDENTITY", 401);
+		throw new EmailAuthenticationError();
 	}
 	const { authenticationResult } = await authentication.verify(h1(authorized), challengeId, code);
 	return { mode: "AUTHENTICATION" as const, authenticationResult };
